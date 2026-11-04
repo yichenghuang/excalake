@@ -1,0 +1,1037 @@
+openapi: 3.0.3
+info:
+  title: Duckflake Compute Engine API
+  description: |
+    Comprehensive high-performance REST and analytical query execution engine powered by Starlette and DuckDB.
+    Supports ephemeral, thread-safe database attachments (PostgreSQL, SQLite, MySQL) via stateless session-token handshakes (`X-Session-Token`).
+  version: 1.0.0
+servers:
+  - url: http://localhost:8000
+    description: Local Compute Development Server
+paths:
+  /api/v1/health:
+    get:
+      summary: Engine Health Check
+      description: Returns the status and connected SQL engine properties.
+      responses:
+        "200":
+          description: Healthy analytical context.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "healthy"
+                  engine:
+                    type: string
+                    example: "DuckDB"
+
+  /api/v1/namespaces/open:
+    post:
+      summary: Open Ephemeral Database Session Namespace
+      description: Validates database credentials via a synchronous DuckDB ATTACH handshake. If successful, creates an isolated session context in the backend TTLCache with a 15-minute idle timeout.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenNamespaceRequest'
+      responses:
+        "200":
+          description: Ephemeral session handshake success. Returns the session token.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session_token:
+                    type: string
+                    description: Ephemeral token to include in the X-Session-Token request headers.
+                    example: "sess_67cf49c4ab294ea583ad719be405ccf1"
+        "400":
+          description: Connection validation handshake failed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "error"
+                  message:
+                    type: string
+                    example: "Database handshake failed: Catalog Error: Database file does not exist!"
+
+  /api/v1/namespaces/close:
+    post:
+      summary: Gracefully Terminate Database Session Namespace
+      description: Purges session connection credentials from the backend TTLCache cache. All subsequent query attempts utilizing this token will be rejected immediately.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CloseNamespaceRequest'
+      responses:
+        "200":
+          description: Purge successful.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "success"
+                  message:
+                    type: string
+                    example: "Database connection session closed successfully."
+
+  /api/v1/statements:
+    post:
+      summary: Submit Async SQL Statement
+      description: Registers a SQL command. Immediately returns PENDING state (202 Accepted) and spawns an asynchronous analytical background thread worker.
+      parameters:
+        - $ref: '#/components/parameters/X-Session-Token'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StatementRequest'
+      responses:
+        "202":
+          description: Statement accepted for execution.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task_id:
+                    type: string
+                    example: "stmt_cf15fa8b0a994ef0bc08e331bc0de3f3"
+                  status:
+                    type: string
+                    example: "PENDING"
+        "401":
+          description: Unauthorized. Missing X-Session-Token.
+        "419":
+          description: Session Expired. The database session token has timed out.
+
+  /api/v1/jobs:
+    post:
+      summary: Compile and Run Async ETL Pipeline
+      description: Compiles and triggers an ETL batch pipeline. Extracting from source connections, processing with transform scripts, and partitioning outputs as local Parquet/CSV structures.
+      parameters:
+        - $ref: '#/components/parameters/X-Session-Token'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobConfigPayload'
+      responses:
+        "202":
+          description: Pipeline accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task_id:
+                    type: string
+                    example: "job_da0d740eb76c4e09a3fc99c72e25adbc"
+                  status:
+                    type: string
+                    example: "PENDING"
+        "401":
+          description: Unauthorized.
+
+  /api/v1/tasks/{task_id}:
+    get:
+      summary: Poll Task Status
+      description: Polls the active thread-safe registry to fetch the exact state, metrics, and data outputs of a running/completed analytical statement or pipeline job.
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: The unique task identifier returned upon submission (e.g. stmt_xxx or job_xxx).
+      responses:
+        "200":
+          description: Task state successfully fetched.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskStatusResponse'
+        "404":
+          description: Task not found in process memory.
+
+    delete:
+      summary: Force Task Cancellation (Hard Kill)
+      description: Hard-cancels a task. Sets state to CANCELLED and immediately executes C++ connection-interruption on the underlying active DuckDB thread, terminating execution in-flight.
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Task interrupt successfully signaled.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "cancelled"
+                  task_id:
+                    type: string
+                    example: "stmt_cf15fa8b0a994ef0bc08e331bc0de3f3"
+
+  /api/v1/tasks/{task_id}/results:
+    get:
+      summary: Progressive Data Retrieval for AG Grid (Infinite Row Model)
+      description: |
+        Retrieves paginated row slices (`LIMIT ? OFFSET ?`) from the in-memory materialized DuckDB
+        result table for a completed query task.
+        Designed specifically for AG Grid's Infinite Row Model (`IDatasource.getRows`) to progressively
+        retrieve and render large result sets on demand as the user scrolls, avoiding client memory exhaustion.
+        Each request automatically touches the task's last accessed timestamp to extend its in-memory retention TTL.
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: The unique task identifier returned upon statement execution (e.g. stmt_xxx).
+        - name: startRow
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+          description: 0-based start index of row slice requested by AG Grid datasource (maps to SQL OFFSET).
+        - name: endRow
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+          description: 0-based exclusive end index of row slice requested by AG Grid datasource (endRow - startRow maps to SQL LIMIT).
+      responses:
+        "200":
+          description: Paginated row slice successfully retrieved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedTaskResultsResponse'
+        "400":
+          description: Task has not succeeded yet or invalid startRow/endRow parameters.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "error"
+                  message:
+                    type: string
+                    example: "Task has not succeeded yet"
+        "404":
+          description: Task not found, or active DuckDB connection has expired/been dropped.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "error"
+                  message:
+                    type: string
+                    example: "Task not found"
+        "500":
+          description: Internal error executing paginated query against materialized table.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "error"
+                  message:
+                    type: string
+                    example: "Failed to fetch paginated task results: ..."
+
+  /api/v1/catalogs:
+    get:
+      summary: List Connected Catalogs
+      description: Returns a simple JSON list of all active registered virtual database connection namespaces.
+      responses:
+        "200":
+          description: List of connected catalogs.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+                example: ["excalake", "pg"]
+    post:
+      summary: Register Catalog Connection
+      description: Replicates the validation and registration of an external database connection catalog (Layer 2).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenNamespaceRequest'
+      responses:
+        "201":
+          description: Connection registered and catalog successfully attached.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session_token:
+                    type: string
+                    example: "sess_cf15fa8b0a994ef0bc08e331bc0de3f3"
+                  status:
+                    type: string
+                    example: "success"
+        "400":
+          description: Connection handshake failed with the target database.
+
+  /api/v1/catalogs/{catalog}:
+    get:
+      summary: Get Catalog Connection Detail & Health
+      description: Returns health status and connection details for a specific registered catalog.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Catalog connection details and status.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "healthy"
+                  metadata:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                        example: "postgresql"
+                      database:
+                        type: string
+                        example: "raw_db"
+                      namespace:
+                        type: string
+                        example: "pg"
+        "404":
+          description: Catalog connection not found.
+    delete:
+      summary: Unregister Catalog Connection
+      description: Disconnects the target catalog database connection, clearing session tokens and caches.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Catalog disconnected successfully.
+
+  /api/v1/stage/explore:
+    get:
+      summary: Explore Staged Files
+      description: Lists and filters raw files under the selected local storage location's stage directory, supporting pagination limit.
+      parameters:
+        - name: location
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Symmetrically mapped storage location alias.
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: string
+            default: "/stage/"
+          description: Relative directory path inside the stage volume.
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 2000
+          description: Maximum number of file records to list.
+      responses:
+        "200":
+          description: Stage directory contents successfully listed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "success"
+                  location:
+                    type: string
+                    example: "lake1"
+                  path:
+                    type: string
+                    example: "/stage/"
+                  files:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                          example: "sales_data.csv"
+                        path:
+                          type: string
+                          example: "stage/sales_data.csv"
+                        size:
+                          type: integer
+                          example: 154820
+                        last_modified:
+                          type: number
+                          example: 1782354921.45
+        "400":
+          description: Invalid request parameters or path traversal detected.
+        "404":
+          description: Storage location or path not found on disk.
+
+  /api/v1/stage/inspect:
+    post:
+      summary: Infer CSV Schema and Live Preview
+      description: Reads selected CSV files or matching patterns inside the stage directory with DuckDB to infer columns, data types, and sample preview rows.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - location
+              properties:
+                location:
+                  type: string
+                  example: "lake1"
+                stage_path:
+                  type: string
+                  default: "/stage/"
+                  example: "/stage/monthly_reports/"
+                pattern:
+                  type: string
+                  example: "*.csv"
+                selected_files:
+                  type: array
+                  items:
+                    type: string
+                  example: ["sales_q1.csv", "sales_q2.csv"]
+      responses:
+        "200":
+          description: Inferred schema profiles and rows parsed successfully.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "success"
+                  matched_files_count:
+                    type: integer
+                    example: 2
+                  columns:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                          example: "user_id"
+                        inferred_type:
+                          type: string
+                          example: "BIGINT"
+                  preview_rows:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties:
+                        type: object
+                    example: [{"user_id": 4125, "event": "click", "spent": 12.50}]
+        "400":
+          description: No matching files found or request parameter traversal errors.
+        "404":
+          description: Storage location or target stage sub-path not found.
+        "500":
+          description: DuckDB engine schema inspection or CSV reading failed.
+
+  /api/v1/catalog/{catalog}/databases:
+    get:
+      summary: List Databases in Catalog
+      description: Query catalog databases under the selected Iceberg or external database.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Database names array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+                example: ["raw", "analytics"]
+
+  /api/v1/catalog/{catalog}/databases/{database}/schemas:
+    get:
+      summary: List Schemas in Database
+      description: Query catalog schemas (namespaces) inside a specific database.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: database
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Schema names array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+                example: ["public", "dbo"]
+
+  /api/v1/catalog/{catalog}/databases/{database}/schemas/{schema}/tables:
+    get:
+      summary: List Tables in Schema
+      description: Retrieve list of table names inside a specific schema.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: database
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: schema
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Array of table names inside schema.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+                example: ["customers", "orders"]
+    post:
+      summary: Create Table in Schema
+      description: Creates a new Apache Iceberg table under the specified catalog and schema.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: schema
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - table_name
+                - storage_id
+              properties:
+                table_name:
+                  type: string
+                  example: "new_table"
+                storage_id:
+                  type: string
+                  example: "excalake"
+                schema:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                        example: "id"
+                      type:
+                        type: string
+                        example: "long"
+                      is_nullable:
+                        type: boolean
+                        example: false
+      responses:
+        "200":
+          description: Table created successfully.
+
+  /api/v1/catalog/{catalog}/databases/{database}/schemas/{schema}/tables/{table}:
+    get:
+      summary: Get Table Schema & Metadata Profile
+      description: Returns complete column schemas, physical metadata location, and snapshot profiles.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: database
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: schema
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: table
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Structural details.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  identifier:
+                    type: string
+                    example: "excalake.newdb.default.customers"
+                  schema:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                          example: "id"
+                        data_type:
+                          type: string
+                          example: "long"
+                        is_nullable:
+                          type: boolean
+                          example: false
+                  metadata_location:
+                    type: string
+                    example: "database://excaflake/newdb/default/customers"
+        "404":
+          description: Table not found.
+    delete:
+      summary: Drop Table
+      description: Drop table metadata and optionally purge all physical parquets if ?purge=true.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: database
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: schema
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: table
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: purge
+          in: query
+          schema:
+            type: boolean
+          description: Pass true to execute physical deletion of parquets.
+      responses:
+        "200":
+          description: Table dropped successfully.
+
+  /api/v1/catalog/{catalog}/databases/{database}/schemas/{schema}/tables/{table}/snapshots:
+    get:
+      summary: Get Table Snapshot History
+      description: Returns committed transaction metadata and snapshots sorted descending by time.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: database
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: schema
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: table
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Snapshot logs array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    snapshot_id:
+                      type: string
+                      example: "1284918239012"
+                    timestamp_ms:
+                      type: integer
+                      format: int64
+                      example: 1784514546271
+                    operation:
+                      type: string
+                      example: "APPEND"
+
+  /api/v1/catalog/{catalog}/databases/{database}/schemas/{schema}/tables/{table}/snapshots/expire:
+    post:
+      summary: Expire Table Snapshots
+      description: Expires snapshots older than the specified timestamp threshold.
+      parameters:
+        - name: catalog
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: database
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: schema
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: table
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - older_than_timestamp_ms
+              properties:
+                older_than_timestamp_ms:
+                  type: integer
+                  format: int64
+                  example: 1784514546000
+      responses:
+        "200":
+          description: Snapshots purged successfully.
+
+components:
+  parameters:
+    X-Session-Token:
+      name: X-Session-Token
+      in: header
+      required: false
+      schema:
+        type: string
+      description: Ephemeral Data Session Token required to access external databases (Layer 2). Can be left blank for standard local/default operations.
+      example: "sess_67cf49c4ab294ea583ad719be405ccf1"
+
+  schemas:
+    OpenNamespaceRequest:
+      type: object
+      required:
+        - type
+        - database
+        - namespace
+      properties:
+        type:
+          type: string
+          enum: [postgresql, mysql, sqlite, mock_db]
+          description: Target external driver dialect.
+          example: "postgresql"
+        host:
+          type: string
+          description: Database host address.
+          example: "192.168.1.79"
+        port:
+          type: integer
+          description: Connection port.
+          example: 5432
+        user:
+          type: string
+          description: Database user.
+          example: "user"
+        username:
+          type: string
+          description: Username alias (fully compatible).
+          example: "user"
+        password:
+          type: string
+          description: Secure password credentials (purged from client after open).
+          example: "password"
+        database:
+          type: string
+          description: External database catalog name or SQLite path.
+          example: "trading_db"
+        namespace:
+          type: string
+          description: Ephemeral namespace alias to attach as.
+          example: "pg"
+
+    CloseNamespaceRequest:
+      type: object
+      required:
+        - session_token
+      properties:
+        session_token:
+          type: string
+          example: "sess_67cf49c4ab294ea583ad719be405ccf1"
+
+    StatementRequest:
+      type: object
+      required:
+        - statement
+      properties:
+        statement:
+          type: string
+          description: The raw SQL string to execute.
+          example: "SELECT * FROM products LIMIT 10;"
+        namespace:
+          type: string
+          default: "local"
+          example: "local"
+        database:
+          type: string
+          default: "raw"
+          example: "raw"
+
+    JobConfigPayload:
+      type: object
+      required:
+        - name
+        - source
+        - transform
+        - target
+      properties:
+        name:
+          type: string
+          example: "flexible_platform_etl"
+        schedule:
+          type: string
+          default: "manual"
+          example: "manual"
+        source:
+          type: object
+          properties:
+            type:
+              type: string
+              example: "postgresql"
+            properties:
+              type: object
+              properties:
+                database:
+                  type: string
+                  example: "trading_db"
+                table_name:
+                  type: string
+                  example: "ecommerce_orders"
+        transform:
+          type: object
+          properties:
+            type:
+              type: string
+              example: "sql"
+            properties:
+              type: object
+              properties:
+                query:
+                  type: string
+                  example: "SELECT order_id, user_id, total_amount FROM source_table"
+        target:
+          type: object
+          properties:
+            type:
+              type: string
+              enum: [parquet, duckdb, csv]
+              example: "parquet"
+            namespace:
+              type: string
+              example: "local"
+            database:
+              type: string
+              example: "raw"
+            table_name:
+              type: string
+              example: "products"
+            mode:
+              type: string
+              enum: [overwrite, append]
+              example: "overwrite"
+
+    TaskStatusResponse:
+      type: object
+      properties:
+        task_id:
+          type: string
+          example: "stmt_cf15fa8b0a994ef0bc08e331bc0de3f3"
+        status:
+          type: string
+          enum: [PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED]
+          example: "SUCCEEDED"
+        metrics:
+          type: object
+          properties:
+            rows_read:
+              type: integer
+              example: 10
+            current_phase:
+              type: string
+              example: "completed"
+        error:
+          type: string
+          description: Error details if task has FAILED.
+          example: "Catalog Error: Table Products does not exist!"
+        data:
+          type: object
+          description: Payload returned upon SUCCEEDED statement task.
+          properties:
+            meta:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                    example: "product_id"
+                  type:
+                    type: string
+                    example: "fixed"
+            data:
+              type: array
+              items:
+                type: array
+                items:
+                  type: object
+              example: [[0, "Category_13", "Company_4", "2026-06-23"]]
+            duration_ms:
+              type: integer
+              description: Total statement compilation and execution duration in milliseconds.
+              example: 12
+        row_count:
+          type: integer
+          description: Total number of rows in the materialized result table, used by AG Grid Infinite Row Model to calculate virtual scroll boundaries.
+          example: 1500
+        chunks:
+          type: array
+          description: List of Parquet download block link payloads if dataset exceeds spillover threshold (> 50,000 rows).
+          items:
+            type: object
+            properties:
+              url:
+                type: string
+                example: "/api/v1/statements/stmt_uuid/download"
+
+    PaginatedTaskResultsResponse:
+      type: object
+      description: Paginated row slice payload formatted specifically for AG Grid Infinite Row Model datasource.
+      required:
+        - task_id
+        - startRow
+        - endRow
+        - totalRows
+        - rows
+      properties:
+        task_id:
+          type: string
+          description: Unique statement task identifier.
+          example: "stmt_cf15fa8b0a994ef0bc08e331bc0de3f3"
+        startRow:
+          type: integer
+          description: The 0-based start row index of this slice (maps to SQL OFFSET).
+          example: 0
+        endRow:
+          type: integer
+          description: The 0-based exclusive end row index of this slice (maps to SQL OFFSET + LIMIT).
+          example: 100
+        totalRows:
+          type: integer
+          description: Total number of rows available across the entire query result set (used by AG Grid to configure virtual scroll height).
+          example: 1500
+        rows:
+          type: array
+          description: Two-dimensional array of row values for the requested slice window.
+          items:
+            type: array
+            items:
+              nullable: true
+          example:
+            - [1, "Category_13", "Company_4", "2026-06-23"]
+            - [2, "Category_21", "Company_9", "2026-07-01"]

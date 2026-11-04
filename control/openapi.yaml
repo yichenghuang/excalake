@@ -1,0 +1,55 @@
+openapi: 3.0.3
+info:
+  title: Duckflake Web Gateway Auth API
+  description: |
+    Core authentication gateway protecting the front-door Web UI of the Duckflake analytical workstation.
+    This service runs natively inside the Node.js development server (Vite middleware) and handles workspace unlock validations.
+  version: 1.0.0
+servers:
+  - url: http://localhost:3000
+    description: Local Node.js / Vite Development Gateway
+paths:
+  /api/v1/auth/login:
+    post:
+      summary: Validate Workspace Token (Unlock Front-Door)
+      description: Verifies if the user-provided access token matches the active Node.js server WORKSPACE_TOKEN.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - token
+              properties:
+                token:
+                  type: string
+                  description: The secure workspace access token.
+                  example: "dev-token-uuid-xyz"
+      responses:
+        "200":
+          description: Successful authentication. Persistent state can now be saved in localStorage.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  token:
+                    type: string
+                    example: "dev-token-uuid-xyz"
+        "401":
+          description: Unauthorized. Stale, incorrect, or empty token provided.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  error:
+                    type: string
+                    example: "Invalid workspace token"
