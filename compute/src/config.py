@@ -38,11 +38,15 @@ class CloseNamespaceRequest(BaseModel):
 class SourceProperties(BaseModel):
     host: Optional[str] = None
     port: Optional[int] = None
-    database: str
+    database: Optional[str] = None
     schema_name: Optional[str] = Field(default="public", alias="schema")
     user: Optional[str] = None
     password: Optional[str] = None
-    table_name: str
+    table_name: Optional[str] = None
+    path: Optional[str] = None
+    file_path: Optional[str] = None
+    task_id: Optional[str] = None
+    query_id: Optional[str] = None
 
 class JobSource(BaseModel):
     type: str
@@ -89,3 +93,6 @@ class TaskStatusResponse(BaseModel):
     completed_at: Optional[datetime] = None
     last_accessed_at: Optional[datetime] = None
     error: Optional[str] = None
+    target_file: Optional[str] = None
+    result_file_path: Optional[str] = None
+    query_id: Optional[str] = None

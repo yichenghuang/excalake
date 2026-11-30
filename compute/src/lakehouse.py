@@ -9,7 +9,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.types import NestedField, LongType, DoubleType, StringType, BooleanType, DecimalType, TimestampType, DateType
 from catalog import Catalog
 from iceberg import catalog_manager, global_catalog, create_iceberg_catalog, IcebergTable
-from storage import default_storage
+from storage import default_storage, get_storage
 
 # --- Existing excaflakeLakehouse Ingestion & Reading Logic ---
 
@@ -126,36 +126,35 @@ class excaflakeLakehouse:
             
             target_location = namespace_alias if (namespace_alias and (namespace_alias.startswith("/") or namespace_alias.startswith("file://") or namespace_alias.startswith("s3://"))) else default_location
             
-            # Ensure locations are standardized URIs
-            if not target_location.startswith("file://") and not target_location.startswith("s3://"):
-                target_physical_uri = f"file://{os.path.abspath(target_location)}"
-            else:
-                target_physical_uri = target_location
-                
-            metadata_storage_path = target_location
-            if not metadata_storage_path.startswith("file://") and not metadata_storage_path.startswith("s3://"):
-                metadata_storage_path = f"file://{os.path.abspath(metadata_storage_path)}"
-            
-            # Resolve physical paths cleanly
-            meta_path_clean = metadata_storage_path.replace("file://", "")
-            target_path_clean = target_physical_uri.replace("file://", "")
-            
-            metadata_table_dir = default_storage.join(meta_path_clean, db_name, schema_name, table_name)
-            target_table_dir = default_storage.join(target_path_clean, db_name, schema_name, table_name)
-            
+            if hasattr(catalog, "resolve_storage_location"):
+                try:
+                    target_location = catalog.resolve_storage_location(target_location)
+                except Exception:
+                    pass
+
+            target_storage = get_storage(target_location)
+            target_physical_uri = target_storage.normalize_uri(target_location)
+            if target_physical_uri.startswith("file://s3://"):
+                target_physical_uri = target_physical_uri[7:]
+
+            metadata_table_dir, target_data_dir = target_storage.build_table_paths(
+                target_physical_uri, db_name, schema_name, table_name
+            )
+
             # Symmetrically create target folders
-            default_storage.ensure_directory(target_table_dir)
-            default_storage.ensure_directory(metadata_table_dir)
-            
-            location = f"file://{metadata_table_dir}"
+            target_storage.ensure_directory(target_data_dir)
+            target_storage.ensure_directory(metadata_table_dir)
+
+            location = metadata_table_dir
             properties = {}
             if target_physical_uri:
-                properties["write.data.path"] = f"file://{target_table_dir}/data"
-            
+                properties["write.data.path"] = target_data_dir
+
             table = catalog.create_table(fq_table_id, schema=schema, location=location, properties=properties)
             
         # STREAMING_CHUNK:Appending data stream to the Iceberg target table via storage abstraction...
-        default_storage.append_to_iceberg(table, arrow_table, namespace_alias, catalog=catalog)
+        target_storage = get_storage(namespace_alias)
+        target_storage.append_to_iceberg(table, arrow_table, namespace_alias, catalog=catalog)
 
     def read(self, table_id: str, sql_filter: Optional[str] = None, namespace_alias: str = "local") -> duckdb.DuckDBPyRelation:
         """

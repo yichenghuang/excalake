@@ -423,31 +423,145 @@ export const DatabaseExplorer: React.FC = () => {
     }
   };
 
+  const getResourceIcon = (level: number, itemName: string, isLast: boolean) => {
+    const lower = itemName.toLowerCase();
+    // Extensible for future file browsing
+    if (lower.endsWith('.parquet')) {
+      return (
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#059669" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+          <polyline points="14 2 14 8 20 8"/>
+          <line x1="16" y1="13" x2="8" y2="13"/>
+          <line x1="16" y1="17" x2="8" y2="17"/>
+        </svg>
+      );
+    }
+    if (lower.endsWith('.csv')) {
+      return (
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#D97706" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+          <polyline points="14 2 14 8 20 8"/>
+        </svg>
+      );
+    }
+    if (lower.endsWith('.json')) {
+      return (
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#7C3AED" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <polyline points="4 7 4 4 20 4 20 7"/>
+          <line x1="9" y1="20" x2="15" y2="20"/>
+          <line x1="12" y1="4" x2="12" y2="20"/>
+        </svg>
+      );
+    }
+    if (lower.endsWith('.pdf')) {
+      return (
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#DC2626" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+          <polyline points="14 2 14 8 20 8"/>
+        </svg>
+      );
+    }
+    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+      return (
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+          <circle cx="8.5" cy="8.5" r="1.5"/>
+          <polyline points="21 15 16 10 5 21"/>
+        </svg>
+      );
+    }
+
+    if (level === 0) {
+      // Catalog / Root Storage
+      return (
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <ellipse cx="12" cy="5" rx="9" ry="3"/>
+          <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/>
+          <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
+        </svg>
+      );
+    }
+    if (level === 1) {
+      // Database / Storage Container
+      return (
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#475569" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/>
+          <path d="M18 14h-8"/>
+          <path d="M15 18h-5"/>
+        </svg>
+      );
+    }
+    if (level === 2) {
+      if (is3TierCatalog && isLast) {
+        return (
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+            <line x1="3" y1="9" x2="21" y2="9"/>
+            <line x1="3" y1="15" x2="21" y2="15"/>
+            <line x1="12" y1="9" x2="12" y2="21"/>
+          </svg>
+        );
+      }
+      return (
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#64748B" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>
+        </svg>
+      );
+    }
+    // Level 3 / Table Level
+    return (
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+        <line x1="3" y1="9" x2="21" y2="9"/>
+        <line x1="3" y1="15" x2="21" y2="15"/>
+        <line x1="12" y1="9" x2="12" y2="21"/>
+      </svg>
+    );
+  };
+
   const renderBreadcrumbs = () => {
     return (
-      <div style={styles.breadcrumbHeader}>
-        <span onClick={() => { setExplorerPath([]); setFilterText(''); }} style={styles.breadcrumbRoot}>
-          📁 {t('catalog.explorerTitle', 'Catalogs')}
-        </span>
+      <nav aria-label="Breadcrumb" style={styles.breadcrumbHeader}>
+        <button
+          onClick={() => { setExplorerPath([]); setFilterText(''); }}
+          style={explorerPath.length === 0 ? styles.breadcrumbActiveChip : styles.breadcrumbChip}
+          title={t('catalog.explorerTitle', 'Catalogs')}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+            <ellipse cx="12" cy="5" rx="9" ry="3"/>
+            <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/>
+            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
+          </svg>
+          <span style={styles.breadcrumbChipText}>{t('catalog.explorerTitle', 'Catalogs')}</span>
+        </button>
+
         {explorerPath.map((item, idx) => {
           const isLast = idx === explorerPath.length - 1;
           const targetPath = explorerPath.slice(0, idx + 1);
           return (
             <React.Fragment key={idx}>
-              <span style={{ color: '#94A3B8' }}>/</span>
-              {isLast ? (
-                <span style={styles.breadcrumbActive}>
-                  {item}
-                </span>
-              ) : (
-                <span onClick={() => { setExplorerPath(targetPath); setFilterText(''); }} style={styles.breadcrumbLink}>
-                  {item}
-                </span>
-              )}
+              <span style={styles.breadcrumbChevron}>
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <polyline points="9 18 15 12 9 6"/>
+                </svg>
+              </span>
+              <button
+                onClick={() => {
+                  if (!isLast) {
+                    setExplorerPath(targetPath);
+                    setFilterText('');
+                  }
+                }}
+                style={isLast ? styles.breadcrumbActiveChip : styles.breadcrumbChip}
+                title={item}
+              >
+                {getResourceIcon(idx, item, isLast)}
+                <span style={styles.breadcrumbChipText}>{item}</span>
+              </button>
             </React.Fragment>
           );
         })}
-      </div>
+      </nav>
     );
   };
 
@@ -562,23 +676,83 @@ export const DatabaseExplorer: React.FC = () => {
     );
   };
 
-  const getTableTypeTag = () => {
+  const getResourceBadge = () => {
     const activeCatalog = (explorerPath[0] || '').toLowerCase().trim();
-    if (activeCatalog === 'excalake' || activeCatalog === 'excaflake') {
-      return 'ICEBERG TABLE';
+    const tableName = (is3TierCatalog ? explorerPath[2] : explorerPath[3]) || '';
+    const lowerName = tableName.toLowerCase();
+
+    // Extensible for future file types (CSV, Parquet, JSON, PDF, JPG, PNG)
+    if (lowerName.endsWith('.parquet')) {
+      return (
+        <span style={styles.badgeParquet}>
+          <span style={styles.badgeDotGreen}>●</span> PARQUET FILE
+        </span>
+      );
     }
+    if (lowerName.endsWith('.csv')) {
+      return (
+        <span style={styles.badgeCsv}>
+          <span style={styles.badgeDotAmber}>●</span> CSV FILE
+        </span>
+      );
+    }
+    if (lowerName.endsWith('.json')) {
+      return (
+        <span style={styles.badgeJson}>
+          <span style={styles.badgeDotPurple}>●</span> JSON FILE
+        </span>
+      );
+    }
+    if (lowerName.endsWith('.pdf')) {
+      return (
+        <span style={styles.badgePdf}>
+          <span style={styles.badgeDotRed}>●</span> PDF DOCUMENT
+        </span>
+      );
+    }
+    if (lowerName.endsWith('.png') || lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) {
+      return (
+        <span style={styles.badgeImage}>
+          <span style={styles.badgeDotBlue}>●</span> IMAGE FILE
+        </span>
+      );
+    }
+
+    if (activeCatalog === 'excalake' || activeCatalog === 'excaflake' || activeCatalog === 'polaris' || activeCatalog === 'local-polaris') {
+      return (
+        <span style={styles.badgeIceberg}>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+            <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+            <polyline points="2 17 12 22 22 17"/>
+            <polyline points="2 12 12 17 22 12"/>
+          </svg>
+          Iceberg Table
+        </span>
+      );
+    }
+
     const matched = remoteNamespaces.find(
       (ns) => ns.name.toLowerCase().trim() === activeCatalog
     );
     if (matched) {
       const type = matched.type.toLowerCase().trim();
-      if (type === 'postgresql') return 'POSTGRESQL TABLE';
-      if (type === 'mysql') return 'MYSQL TABLE';
-      if (type === 'sqlite') return 'SQLITE TABLE';
-      if (type === 'mock_db') return 'MOCK DATABASE TABLE';
-      return `${type.toUpperCase()} TABLE`;
+      return (
+        <span style={styles.badgeRelational}>
+          <span style={styles.badgeDotSlate}>●</span> {`${type.toUpperCase()} Table`}
+        </span>
+      );
     }
-    return 'ICEBERG TABLE';
+
+    return (
+      <span style={styles.badgeIceberg}>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#2563EB" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+          <polyline points="2 17 12 22 22 17"/>
+          <polyline points="2 12 12 17 22 12"/>
+        </svg>
+        Iceberg Table
+      </span>
+    );
   };
 
   const renderTableDetails = () => {
@@ -586,9 +760,16 @@ export const DatabaseExplorer: React.FC = () => {
       <div style={styles.detailContainer}>
         {/* Table Title and Status Header */}
         <div style={styles.tableDetailHeader}>
-          <div>
-            <span style={styles.tableDetailTag}>{getTableTypeTag()}</span>
-            <h2 style={styles.tableDetailName}>{is3TierCatalog ? explorerPath[2] : explorerPath[3]}</h2>
+          <div style={styles.tableDetailTitleArea}>
+            <div style={styles.tableTitleRow}>
+              <h1 style={styles.tableDetailName}>
+                {is3TierCatalog ? explorerPath[2] : explorerPath[3]}
+              </h1>
+              {getResourceBadge()}
+            </div>
+            <div style={styles.tableContextSubtitle}>
+              <span>{explorerPath.slice(0, -1).join('  ›  ')}</span>
+            </div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <button
@@ -1100,28 +1281,61 @@ const styles: { [key: string]: React.CSSProperties } = {
   breadcrumbHeader: {
     display: 'flex',
     alignItems: 'center',
-    gap: '8px',
-    fontSize: '13.5px',
-    fontWeight: 500,
-    color: '#475569', // Symmetrically update to darker gray for better high-contrast hierarchy
+    gap: '6px',
+    flexWrap: 'wrap',
     marginBottom: '20px',
     borderBottom: '1px solid #E2E8F0',
-    paddingBottom: '12px',
+    paddingBottom: '14px',
     boxSizing: 'border-box',
   },
-  breadcrumbRoot: {
+  breadcrumbChip: {
+    backgroundColor: '#F8FAFC',
+    border: '1px solid #E2E8F0',
+    borderRadius: '6px',
+    padding: '4px 8px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    fontSize: '12px',
+    fontWeight: 500,
+    color: '#475569',
     cursor: 'pointer',
-    color: '#2563EB',
-    transition: 'color 150ms ease',
+    outline: 'none',
+    transition: 'all 120ms ease',
+    textDecoration: 'none',
+    fontFamily: 'inherit',
+    boxSizing: 'border-box',
   },
-  breadcrumbLink: {
-    cursor: 'pointer',
-    color: '#2563EB',
-    transition: 'color 150ms ease',
-  },
-  breadcrumbActive: {
-    color: '#0F172A',
+  breadcrumbActiveChip: {
+    backgroundColor: '#EFF6FF',
+    border: '1px solid #BFDBFE',
+    borderRadius: '6px',
+    padding: '4px 8px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
+    fontSize: '12px',
     fontWeight: 600,
+    color: '#1D4ED8',
+    cursor: 'default',
+    outline: 'none',
+    textDecoration: 'none',
+    fontFamily: 'inherit',
+    boxSizing: 'border-box',
+  },
+  breadcrumbChipText: {
+    maxWidth: '220px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    lineHeight: '1.2',
+  },
+  breadcrumbChevron: {
+    color: '#94A3B8',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    userSelect: 'none',
   },
   viewHeader: {
     display: 'flex',
@@ -1230,9 +1444,39 @@ const styles: { [key: string]: React.CSSProperties } = {
   tableDetailHeader: {
     display: 'flex',
     justifyContent: 'space-between',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     flexWrap: 'wrap',
     gap: '16px',
+    paddingBottom: '16px',
+    borderBottom: '1px solid #E2E8F0',
+    marginBottom: '8px',
+  },
+  tableDetailTitleArea: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '6px',
+  },
+  tableTitleRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '12px',
+    flexWrap: 'wrap',
+  },
+  tableDetailName: {
+    margin: 0,
+    fontSize: '24px',
+    fontWeight: 700,
+    color: '#0F172A',
+    letterSpacing: '-0.3px',
+    lineHeight: '1.2',
+  },
+  tableContextSubtitle: {
+    fontSize: '12px',
+    color: '#64748B',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '4px',
+    fontWeight: 500,
   },
   tableDetailTag: {
     fontSize: '10px',
@@ -1243,12 +1487,97 @@ const styles: { [key: string]: React.CSSProperties } = {
     borderRadius: '12px',
     letterSpacing: '0.5px',
   },
-  tableDetailName: {
-    margin: '6px 0 0 0',
-    fontSize: '22px',
-    fontWeight: 700,
-    color: '#0F172A',
+  badgeIceberg: {
+    backgroundColor: '#EFF6FF',
+    color: '#1E40AF',
+    border: '1px solid #BFDBFE',
+    padding: '3px 9px',
+    borderRadius: '6px',
+    fontSize: '11px',
+    fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+    letterSpacing: '0.1px',
   },
+  badgeParquet: {
+    backgroundColor: '#F0FDF4',
+    color: '#166534',
+    border: '1px solid #BBF7D0',
+    padding: '3px 9px',
+    borderRadius: '6px',
+    fontSize: '11px',
+    fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+  },
+  badgeCsv: {
+    backgroundColor: '#FEF3C7',
+    color: '#92400E',
+    border: '1px solid #FDE68A',
+    padding: '3px 9px',
+    borderRadius: '6px',
+    fontSize: '11px',
+    fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+  },
+  badgeJson: {
+    backgroundColor: '#F3E8FF',
+    color: '#6B21A8',
+    border: '1px solid #E9D5FF',
+    padding: '3px 9px',
+    borderRadius: '6px',
+    fontSize: '11px',
+    fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+  },
+  badgePdf: {
+    backgroundColor: '#FEE2E2',
+    color: '#991B1B',
+    border: '1px solid #FECACA',
+    padding: '3px 9px',
+    borderRadius: '6px',
+    fontSize: '11px',
+    fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+  },
+  badgeImage: {
+    backgroundColor: '#F1F5F9',
+    color: '#334155',
+    border: '1px solid #CBD5E1',
+    padding: '3px 9px',
+    borderRadius: '6px',
+    fontSize: '11px',
+    fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+  },
+  badgeRelational: {
+    backgroundColor: '#F8FAFC',
+    color: '#334155',
+    border: '1px solid #E2E8F0',
+    padding: '3px 9px',
+    borderRadius: '6px',
+    fontSize: '11px',
+    fontWeight: 600,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+  },
+  badgeDotGreen: { color: '#16A34A', fontSize: '9px' },
+  badgeDotAmber: { color: '#D97706', fontSize: '9px' },
+  badgeDotPurple: { color: '#9333EA', fontSize: '9px' },
+  badgeDotRed: { color: '#DC2626', fontSize: '9px' },
+  badgeDotBlue: { color: '#2563EB', fontSize: '9px' },
+  badgeDotSlate: { color: '#64748B', fontSize: '9px' },
   maintenanceBtn: {
     backgroundColor: '#F1F5F9',
     border: '1px solid #E2E8F0',

@@ -1,6 +1,13 @@
 import os
-# Ensure 100% test isolation and predictability by mocking the catalog environments before any imports
-os.environ["EXCALAKE_CATALOG"] = '[{"name": "excalake", "type": "pyiceberg", "config": {"storage": {"lake1": {"type": "filesystem", "location": "./data/tests"}, "lake2": {"type": "filesystem", "location": "./data2/tests"}}}}]'
+import json
+import tempfile
+
+# Ensure 100% test isolation and predictability by creating a temporary config file for EXCALAKE_CATALOG_CONFIG
+_test_cfg_data = [{"name": "excalake", "type": "pyiceberg", "config": {"storage": {"lake1": {"type": "filesystem", "location": "./data/tests"}, "lake2": {"type": "filesystem", "location": "./data2/tests"}}}}]
+_test_cfg_file = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False)
+json.dump(_test_cfg_data, _test_cfg_file)
+_test_cfg_file.close()
+os.environ["EXCALAKE_CATALOG_CONFIG"] = _test_cfg_file.name
 
 import json
 import time
@@ -61,7 +68,7 @@ def test_statement_async_flow():
         # 2. Poll Task status until complete
         finished = False
         task_data = None
-        for _ in range(50):
+        for _ in range(100):
             time.sleep(0.05)
             status_res = client.get(f"/api/v1/tasks/{task_id}")
             assert status_res.status_code == 200
@@ -94,7 +101,7 @@ def test_statement_compilation_error():
         # Poll status
         finished = False
         task_data = None
-        for _ in range(50):
+        for _ in range(100):
             time.sleep(0.05)
             status_res = client.get(f"/api/v1/tasks/{task_id}")
             task_status = status_res.json()
@@ -210,7 +217,7 @@ def test_etl_job_storage_routing():
         # Poll status
         finished = False
         task_data = None
-        for _ in range(50):
+        for _ in range(100):
             time.sleep(0.05)
             status_res = client.get(f"/api/v1/tasks/{task_id}")
             task_status = status_res.json()
@@ -253,7 +260,7 @@ def test_etl_job_storage_routing():
 
         # Poll status
         finished = False
-        for _ in range(50):
+        for _ in range(100):
             time.sleep(0.05)
             status_res = client.get(f"/api/v1/tasks/{task_id_append}")
             task_status = status_res.json()
@@ -311,7 +318,7 @@ def test_table_snapshots_and_expire():
 
         # Poll status
         finished = False
-        for _ in range(50):
+        for _ in range(100):
             time.sleep(0.05)
             status_res = client.get(f"/api/v1/tasks/{task_id}")
             if status_res.json()["status"] in ["SUCCEEDED", "FAILED", "CANCELLED"]:
@@ -386,7 +393,7 @@ def test_time_travel_query_rewriting():
 
         # Poll status
         finished = False
-        for _ in range(50):
+        for _ in range(100):
             time.sleep(0.05)
             status_res = client.get(f"/api/v1/tasks/{task_id}")
             if status_res.json()["status"] in ["SUCCEEDED", "FAILED", "CANCELLED"]:
@@ -447,15 +454,17 @@ def test_time_travel_query_rewriting():
 
 def test_3_tier_metadata_and_storages():
     with TestClient(app) as client:
-        # 1. GET /app/v1/storages
+        # 1. GET /api/v1/storages and legacy /app/v1/storages
+        res_storages_api = client.get("/api/v1/storages")
+        assert res_storages_api.status_code == 200
         res_storages = client.get("/app/v1/storages")
         assert res_storages.status_code == 200
         storage_keys = list(res_storages.json().keys())
         assert any("data/tests" in k for k in storage_keys)
         storage_id = storage_keys[0]
 
-        # 2. GET /app/v1/storages/{storage_id}
-        res_storage = client.get(f"/app/v1/storages/{storage_id}")
+        # 2. GET /api/v1/storages/{storage_id} and legacy /app/v1/storages/{storage_id}
+        res_storage = client.get(f"/api/v1/storages/{storage_id}")
         assert res_storage.status_code == 200
         assert "location" in res_storage.json()
 

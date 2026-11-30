@@ -84,13 +84,18 @@ export function fetchStorageNamespacesWithCache(forceRefresh: boolean = false) {
 
 export async function fetchAppStorages(catalog?: string): Promise<string[]> {
   // Lists physical storage targets, optionally filtered by catalog
-  const url = catalog ? `/app/v1/storages?catalog=${encodeURIComponent(catalog)}` : `/app/v1/storages`;
+  const url = catalog ? `/api/v1/storages?catalog=${encodeURIComponent(catalog)}` : `/api/v1/storages`;
   const response = await fetch(url);
   if (!response.ok) {
-    throw new Error('Failed to query physical storage targets');
+    const fallbackRes = await fetch(catalog ? `/app/v1/storages?catalog=${encodeURIComponent(catalog)}` : `/app/v1/storages`);
+    if (!fallbackRes.ok) {
+      throw new Error('Failed to query physical storage targets');
+    }
+    const data = await fallbackRes.json();
+    return Array.isArray(data) ? data : Object.keys(data) || [];
   }
   const data = await response.json();
-  return Object.keys(data) || [];
+  return Array.isArray(data) ? data : Object.keys(data) || [];
 }
 
 export interface StageFile {

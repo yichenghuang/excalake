@@ -1,140 +1,171 @@
-# Excalake Data Analytics & Catalog Engine
+# Excalake Compute Engine
 
-***Excalake*** is a high-performance, lightweight analytics engine and data lakehouse catalog coordinator, powered by **DuckDB**, **Starlette**, and **Apache Iceberg (PyIceberg)**.
+The high-performance analytics engine and data lakehouse coordinator powering **Excalake**, built with **Python**, **DuckDB**, **Starlette**, and **Apache Iceberg (PyIceberg)**.
 
 ---
 
-## Architecture Highlights
+## Architecture Overview
 
-- **Pure Starlette REST Endpoints**: Optimized with pure Starlette for lightning-fast, zero-overhead execution of all platform metadata, storage mappings, and query orchestrations.
-- **Unified 3-Tier Enterprise Catalog (`/api/v1/catalog`)**:
-  - Implements a modern **`Catalog.Schema.Table`** metadata exploration structure.
-  - Dynamically inspects registered Iceberg catalogs (e.g. `excalake`) and any active attached database connection session namespaces (PostgreSQL, SQLite) in real-time.
-- **RESTful Connection Management (`/api/v1/catalogs`)**:
-  - Opens, lists, inspects (health-pings), and disconnects database catalog connection sessions.
-  - Opens connections via a DuckDB driver handshake returning `HTTP 201 Created` with a secure, ephemeral session token.
-- **Time-Travel Query Rewriting AST Middleware**:
-  - Leverages `sqlglot` (T-SQL reader, DuckDB writer) to recursively parse SQL statements in active WebSocket query streams and background statement executors.
-  - Automatically rewrites temporal `FOR SYSTEM_TIME AS OF` queries into native, optimized DuckDB `iceberg_scan` functions pointing directly to historical snapshot metadata.
-- **Bi-directional WebSocket Query Streaming (`/api/v1/query`)**:
-  - Streams high-speed columnar data batches utilizing an Apache Arrow `RecordBatchReader(batch_size=10000)`.
-  - Sends a schema initialization Text Frame, streams batches as high-speed Binary Frames, and closes with an End-Of-Stream (EOS) Text Frame.
-- **Real-Time Cancel Capability**:
-  - Provides dual-channel query cancel support via `DELETE /api/v1/tasks/{task_id}` using DuckDB's DB-API `connection.interrupt()`.
-- **Physical Storage Mappings (`/app/v1/storages`)**:
-  - Resolves target Parquet file destinations dynamically based on physical storage keys provided in the `EXCALAKE_STORAGE` environment variable.
+The compute layer operates as a lightweight, embeddable analytics engine that unifies in-memory SQL execution, open lakehouse formats, and multi-tier storage:
+
+```
+┌────────────────────────────────────────────────────────────────────────┐
+│                        FastAPI / Starlette Engine                      │
+│                                                                        │
+│   REST Gateway: Statements · Tasks · Catalogs · Storages · Jobs        │
+│   WebSocket: Columnar RecordBatchReader Binary Streaming               │
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │
+                                    ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│                         Query Processing Layer                         │
+│                                                                        │
+│   sqlglot AST Rewriter (Time-Travel FOR SYSTEM_TIME AS OF Rewriting)   │
+│   DuckDB In-Memory Execution Engine & Disk-Spill Management            │
+│   Zero-Copy Parquet Reading Bypass & QUERIES_DIR Caching               │
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │
+                                    ▼
+┌───────────────────────────────────┴────────────────────────────────────┐
+│                        Core Platform Abstractions                      │
+│                                                                        │
+│   Catalog           Storage             Source              Target     │
+│   · PyIceberg       · Filesystem        · PostgreSQL        · Iceberg  │
+│   · Polaris REST    · S3 (SeaweedFS)    · MySQL / SQLite    · Parquet  │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Core Abstractions
+
+1. **Catalog (`catalog.py`, `iceberg.py`)**:
+   Defines the abstract `Catalog` capability contract.
+   * `PyIcebergCatalog`: Manages local SQLite-backed Iceberg tables (`metadata.db`).
+   * `PolarisCatalog`: Discovers and queries remote catalogs managed by an Apache Polaris REST server, mapping discovered storage configurations without pushing or mutating catalogs on the server.
+2. **Storage (`storage.py`)**:
+   Provides a unified storage interface across file protocols.
+   * `FilesystemStorage`: Handles local disk storage, supporting multi-tier setups (e.g. HDD and SSD arrays).
+   * `S3Storage`: Connects to generic S3-compatible object stores (SeaweedFS, MinIO, Ceph, AWS S3) and dynamically generates DuckDB temporary secrets.
+3. **Source & Connector (`connectors.py`)**:
+   Unified database proxy abstraction. Dynamically mounts external connections (PostgreSQL, MySQL, SQLite, MSSQL, Oracle) or flat CSV files into DuckDB sessions using just-in-time `ATTACH` queries.
+4. **Transform**:
+   SQL transformations transpiled through `sqlglot` AST parsing. Automatically rewrites Iceberg time-travel syntax (`FOR SYSTEM_TIME AS OF ...`) into native DuckDB snapshot reads.
+5. **Target**:
+   Destination configuration for table materialization. Supports **overwrite** (full create/replace) and **append** modes with optional automatic schema evolution (`schema_policy: "expand"`).
+6. **Job & Task (`http_routes.py`, `cleanup_worker.py`)**:
+   Asynchronous execution model. Queries and ETL transfers execute inside a managed thread pool, tracked in `ALL_TASKS`, stream results to Parquet in `QUERIES_DIR`, and are garbage-collected after 24 hours by a background worker.
+
+---
+
+## API Overview
+
+The engine provides pure Starlette REST and WebSocket endpoints. For the full OpenAPI 3.0 specification, refer to **[`openapi.yaml`](./openapi.yaml)**.
+
+### Query Execution & Streaming
+* `POST /api/v1/statements`: Dispatches an asynchronous SQL statement, returning a `task_id` for client polling.
+* `POST /api/v1/query`: Executes synchronous metadata or preview queries.
+* `WebSocket /api/v1/query`: Bidirectional binary Arrow stream for low-latency query results using `RecordBatchReader`.
+
+### Task Lifecycle & Results
+* `GET /api/v1/tasks/{task_id}`: Polls execution status (`PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`) and execution metrics (`row_count`, `duration_ms`).
+* `GET /api/v1/tasks/{task_id}/results`: Retrieves paginated rows from the cached Parquet result file.
+* `DELETE /api/v1/tasks/{task_id}`: Cancels an in-flight query using DuckDB `connection.interrupt()`.
+
+### ETL & Table Ingestion
+* `POST /api/v1/jobs`: Submits an asynchronous data transfer job from database/CSV sources or cached query results (`source.type: "parquet"`) into an Iceberg table.
+
+### Catalog & Metadata Discovery
+* `GET /api/v1/catalogs`: Lists active catalog connections and database connectors.
+* `GET /api/v1/catalog/{catalog}/databases`: Lists databases within a catalog.
+* `GET /api/v1/catalog/{catalog}/databases/{db}/schemas`: Lists schemas within a database.
+* `GET /api/v1/schemas`: Unified schema discovery endpoint.
+* `GET /api/v1/tables`: Lists tables within a catalog/database/schema.
+* `GET /api/v1/schema`: Inspects column definitions and data types for a table.
+
+### Storage Target Discovery
+* `GET /api/v1/storages`: Discovers allowed storage locations for catalogs (e.g. `s3://sw-warehouse` or local paths).
 
 ---
 
 ## Environment Configurations
 
-The engine is configured dynamically using the following environment variables (parsed as raw text or multiline JSON):
+The engine is configured via environment variables or `.env` files:
 
-- `EXCALAKE_CATALOG`: A JSON string representing the active Iceberg catalog backend configurations. It supports both a single catalog dictionary or a list array of multiple concurrent catalog definitions (allowing you to connect to local PyIceberg and remote Apache Polaris catalogs simultaneously). If omitted, defaults to a local SQLite-backed PyIceberg catalog with a default `./data` storage location.
-  
-  Example structure (Single-Catalog backward-compatible format):
-  ```json
-  {
-    "name": "excalake",
-    "type": "pyiceberg",
-    "config": {
-      "storage": [
-        {
-          "type": "filesystem",
-          "location": "./data"
-        }
-      ]
+* **`EXCALAKE_CATALOG`**: Path to the `catalog.cfg` JSON file defining S3 storage credentials and Iceberg catalogs. Supports environment variable expansion (`${VAR}`).
+* **`EXCALAKE_TOKEN`**: Static workspace access token (auto-generated if omitted).
+* **`EXCALAKE_UI`**: When set to `true`, serves the static frontend from `src/dist/`.
+* **`EXCALAKE_CACHE`**: Root path for DuckDB spill-to-disk directories and intermediate Parquet caches.
+
+Example `catalog.cfg`:
+```json
+{
+  "storages": [
+    {
+      "type": "s3",
+      "endpoint": "http://192.168.1.79:8333",
+      "prefixes": ["s3://sw-warehouse"],
+      "access_key_id": "${S3_SW_ACCESS_KEY}",
+      "secret_access_key": "${S3_SW_SECRET_KEY}",
+      "use_ssl": false
     }
-  }
-  ```
-
-  Example structure (Multi-Catalog concurrent format - Local + Apache Polaris REST):
-  ```json
-  [
+  ],
+  "catalogs": [
     {
       "name": "local",
       "type": "pyiceberg",
       "config": {
         "storage": {
           "type": "filesystem",
-          "locations": [
-            "/data/iceberg/hdd",
-            "/data/iceberg/ssd"
-          ]
+          "locations": ["./data/iceberg/hdd", "./data/iceberg/ssd"]
         }
       }
     },
     {
-      "name": "excalake",
       "type": "polaris",
       "config": {
-        "uri": "http://192.168.1.79:8181/api/catalog",
-        "warehouse": "excalake",
-        "client_id": "root",
-        "client_secret": "polaris"
+        "uri": "http://localhost:8181/api/catalog",
+        "client_id": "${POLARIS_CLIENT_ID}",
+        "client_secret": "${POLARIS_CLIENT_SECRET}",
+        "warehouses": ["local-polaris", "polaris"]
       }
     }
   ]
-  ```
-  
-  * **`name`**: Symmetrically used inside SQL queries and APIs to select this catalog by name (e.g., `SELECT * FROM local.db.tbl` or `SELECT * FROM excalake.db.tbl`).
-  * **`type`**: Supports `"pyiceberg"` for the SQLite-backed SQL catalog, and `"polaris"` for standard Apache Polaris REST-backed Iceberg Catalogs.
-  * **`config`**:
-    * **For PyIceberg (`pyiceberg`)**: Configures catalog-scoped storage backends under `storage`. The system natively supports two layouts for maximum flexibility:
-      * **The Compact Locations-List format (Standard):** Declares technology backend and path array, e.g., `{"type": "filesystem", "locations": ["/hdd", "/ssd"]}`. Symmetrically, this is standard and matches Polaris's allowedLocations natively.
-      * **The Flat list-of-dicts format (Multi-Backend):** Declares a flat list array of dictionaries where each item specifies its own backend type and path location, e.g., `[{"type": "filesystem", "location": "/hdd"}, {"type": "s3", "location": "s3://company-data"}]`.
-    * **For Polaris (`polaris`)**: Configures the REST connection parameters. PyIceberg REST Catalog automatically performs OAuth2 client credentials token handshakes using the provided credentials. `warehouse` represents the target catalog name configured on your Polaris REST Server. Storage locations are managed directly on the Polaris side (respecting its `allowedLocations`).
-- `WORKSPACE_TOKEN`: Secret token used to authenticate Level 1 workstation logins.
+}
+```
 
 ---
 
-## Development & Tooling
+## Development & Testing
 
-We use `uv` as our primary tool for package, project, and Python version management.
+This project uses **uv** for fast, reliable Python dependency and environment management.
 
-### Prerequisites
+### Setup
 
-Ensure you have `uv` installed. If not, install it using:
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
+# Install dependencies into local virtual environment (.venv)
+uv sync
 ```
 
-### Environment Setup
+### Running the Server
 
-1. **Synchronize Dependencies**
-   Automatically resolves, downloads, and installs dependencies into a local virtual environment (`.venv/`):
-   ```bash
-   uv sync
-   ```
+```bash
+# Start backend in development reload mode
+uv run uvicorn --app-dir src main:app --reload --port 8000
+```
 
-2. **Running the Server**
-   Start the Starlette application with uvicorn via `uv run` by pointing to the app directory `src`:
-   ```bash
-   uv run uvicorn --app-dir src main:app --reload --port 8000
-   ```
+### Running Tests
 
-3. **Running Tests**
-   Execute pytest inside the virtual environment:
-   ```bash
-   uv run pytest
-   ```
+```bash
+# Run full pytest suite
+uv run pytest
+```
 
 ---
 
-## Directory Structure
-```
-compute/
-├── pyproject.toml         # uv-compatible project definition
-├── uv.lock                # Pinned lockfile
-├── openapi.yaml           # OpenAPI 3.0 API specifications document
-├── README.md              # Setup instructions
-├── src/
-│   ├── config.py          # Logger & Pydantic configurations
-│   ├── state.py           # Env parsers, storage mappings, and session state
-│   ├── lakehouse.py       # Global SQLite Iceberg Catalog initialization
-│   ├── http_routes.py     # Starlette REST endpoints (Catalogs, tasks, statements)
-│   ├── ws_routes.py       # WebSocket Query Streaming & Arrow serializers
-│   └── main.py            # Starlette application entrypoint
-└── tests/
-    └── test_main.py       # Comprehensive pytest suite (Snapshots, AST rewriter)
-```
+## Documentation Links
+
+* For the technical documentation index, see **[`docs/README.md`](../docs/README.md)**.
+* For query execution flow and caching details, see **[`docs/architecture/query-flow.md`](../docs/architecture/query-flow.md)**.
+* For ETL ingestion and transfer lifecycle, see **[`docs/architecture/data-ingestion.md`](../docs/architecture/data-ingestion.md)**.
+* For the full REST API specification, see **[`openapi.yaml`](./openapi.yaml)**.

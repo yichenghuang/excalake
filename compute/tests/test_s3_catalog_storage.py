@@ -126,7 +126,7 @@ def test_s3_storage_apis():
     conn.close()
 
 
-def test_excalake_catalog_parsing_with_s3_storage(monkeypatch):
+def test_excalake_catalog_parsing_with_s3_storage(tmp_path, monkeypatch):
     catalog_config = {
         "name": "excalake_s3_test",
         "type": "polaris",
@@ -148,7 +148,9 @@ def test_excalake_catalog_parsing_with_s3_storage(monkeypatch):
         }
     }
 
-    monkeypatch.setenv("EXCALAKE_CATALOG", json.dumps(catalog_config))
+    cfg_file = tmp_path / "s3_catalog.json"
+    cfg_file.write_text(json.dumps(catalog_config), encoding="utf-8")
+    monkeypatch.setenv("EXCALAKE_CATALOG_CONFIG", str(cfg_file))
 
     registry = CatalogRegistry()
     assert "excalake_s3_test" in registry.explicit_catalogs
@@ -166,3 +168,139 @@ def test_excalake_catalog_parsing_with_s3_storage(monkeypatch):
     scopes = [str(s[2]) for s in secrets]
     assert any("s3://sw-warehouse" in sc for sc in scopes)
     conn.close()
+
+
+def test_excalake_catalog_multi_catalog_parsing(tmp_path, monkeypatch):
+    catalog_str = """[{"name":"local","type":"pyiceberg","config":{"storage":{"type":"filesystem","locations":["./data/iceberg/hdd","./data/iceberg/ssd"]}}},{"name":"local-polaris","type":"polaris","config":{"uri":"http://localhost:8181/api/catalog","warehouse":"local-polaris","client_id":"root","client_secret":"polaris","storage":{"type":"filesystem","default_base_location":"file:///data/iceberg/hdd","locations":["file:///data/iceberg/hdd","file:///data/iceberg/ssd"]}}},{"name":"polaris","type":"polaris","config":{"uri":"http://localhost:8181/api/catalog","warehouse":"polaris","client_id":"root","client_secret":"polaris","storage":{"type":"s3","endpoint":"http://192.168.1.79:8333","access_key_id":"A7F39C2E8B1D40FA","secret_access_key":"mK8yvT4N9wP2xL5qR8sU1vW4zB7eA0dG","scope":"s3://sw-warehouse","url_style":"path","use_ssl":false,"region":"us-east-1"}}}]"""
+
+    cfg_file = tmp_path / "multi_catalog.json"
+    cfg_file.write_text(catalog_str, encoding="utf-8")
+    monkeypatch.setenv("EXCALAKE_CATALOG_CONFIG", str(cfg_file))
+
+    registry = CatalogRegistry()
+    assert "local" in registry.explicit_catalogs
+    assert "local-polaris" in registry.explicit_catalogs
+    assert "polaris" in registry.explicit_catalogs
+
+    # Verify local (pyiceberg)
+    cat_local = registry.get_catalog("local")
+    assert cat_local.type == "pyiceberg"
+    assert len(cat_local.storage) == 2
+
+    # Verify local-polaris (polaris with filesystem)
+    cat_local_polaris = registry.get_catalog("local-polaris")
+    assert cat_local_polaris.type == "polaris"
+    assert "file:///data/iceberg/hdd" in cat_local_polaris.allowed_locations
+    assert "file:///data/iceberg/ssd" in cat_local_polaris.allowed_locations
+    assert cat_local_polaris.default_base_location == "file:///data/iceberg/hdd"
+
+    # Verify polaris (polaris with S3 SeaweedFS)
+    cat_polaris = registry.get_catalog("polaris")
+    assert cat_polaris.type == "polaris"
+    assert "s3://sw-warehouse" in cat_polaris.allowed_locations
+    assert cat_polaris.default_base_location == "s3://sw-warehouse"
+
+    # Verify DuckDB secret creation for polaris S3
+    conn = duckdb.connect()
+    init_duckdb_storage_connection(conn)
+    secrets = conn.execute("SELECT name, type, scope FROM duckdb_secrets() WHERE name='s3_polaris';").fetchall()
+    assert len(secrets) == 1
+    assert "s3://sw-warehouse" in secrets[0][2]
+    conn.close()
+
+
+def test_excalake_catalog_config_missing_file_fallback(monkeypatch):
+    """
+    Verifies that a non-existent file path in EXCALAKE_CATALOG_CONFIG
+    logs an error and safely falls back to default 'excalake' SQLite catalog.
+    """
+    monkeypatch.setenv("EXCALAKE_CATALOG_CONFIG", "/nonexistent/test/path/catalogs.json")
+    registry = CatalogRegistry()
+    assert "excalake" in registry.explicit_catalogs
+    cat = registry.get_catalog("excalake")
+    assert cat.type == "pyiceberg"
+
+
+def test_excalake_catalog_config_invalid_json_fallback(tmp_path, monkeypatch):
+    """
+    Verifies that invalid JSON syntax in EXCALAKE_CATALOG_CONFIG file
+    logs an error and safely falls back to default 'excalake' SQLite catalog.
+    """
+    bad_file = tmp_path / "corrupted_catalogs.json"
+    bad_file.write_text("{this is not valid json!}", encoding="utf-8")
+    monkeypatch.setenv("EXCALAKE_CATALOG_CONFIG", str(bad_file))
+    registry = CatalogRegistry()
+    assert "excalake" in registry.explicit_catalogs
+    cat = registry.get_catalog("excalake")
+    assert cat.type == "pyiceberg"
+
+
+def test_new_catalog_cfg_schema_with_storages_and_warehouses(tmp_path, monkeypatch):
+    """
+    Verifies the new catalog.cfg schema format with top-level 'storages' and 'catalogs',
+    environment variable expansion (${VAR}), and 'warehouses' array in Polaris config.
+    """
+    monkeypatch.setenv("S3_SW_ACCESS_KEY", "A7F39C2E8B1D40FA")
+    monkeypatch.setenv("S3_SW_SECRET_KEY", "mK8yvT4N9wP2xL5qR8sU1vW4zB7eA0dG")
+    monkeypatch.setenv("POLARIS_CLIENT_ID", "root")
+    monkeypatch.setenv("POLARIS_CLIENT_SECRET", "polaris")
+
+    cfg_content = """{
+  "storages": [
+    {
+      "type": "s3",
+      "endpoint": "http://192.168.1.79:8333",
+      "prefixes": ["s3://sw-warehouse"],
+      "access_key_id": "${S3_SW_ACCESS_KEY}",
+      "secret_access_key": "${S3_SW_SECRET_KEY}",
+      "use_ssl": false
+    }
+  ],
+  "catalogs": [
+    {
+      "name": "local",
+      "type": "pyiceberg",
+      "config": {
+        "storage": {
+          "type": "filesystem",
+          "locations": ["./data/iceberg/hdd", "./data/iceberg/ssd"]
+        }
+      }
+    },
+    {
+      "type": "polaris",
+      "config": {
+        "uri": "http://localhost:8181/api/catalog",
+        "client_id": "${POLARIS_CLIENT_ID}",
+        "client_secret": "${POLARIS_CLIENT_SECRET}",
+        "warehouses": ["local-polaris", "polaris"]
+      }
+    }
+  ]
+}"""
+
+    cfg_file = tmp_path / "catalog.cfg"
+    cfg_file.write_text(cfg_content, encoding="utf-8")
+    monkeypatch.setenv("EXCALAKE_CATALOG", str(cfg_file))
+
+    registry = CatalogRegistry()
+    assert "local" in registry.explicit_catalogs
+    assert "local-polaris" in registry.explicit_catalogs
+    assert "polaris" in registry.explicit_catalogs
+
+    # Verify DuckDB secret registered for the prefix
+    conn = duckdb.connect()
+    init_duckdb_storage_connection(conn)
+    secrets = conn.execute("SELECT name, type, scope FROM duckdb_secrets();").fetchall()
+    scopes = [str(s[2]) for s in secrets]
+    assert any("s3://sw-warehouse" in sc for sc in scopes)
+    conn.close()
+
+    # Verify S3Storage resolved for the prefix with expanded env vars
+    store = get_storage("s3://sw-warehouse/default/public/products")
+    assert isinstance(store, S3Storage)
+    assert store.endpoint_url == "http://192.168.1.79:8333"
+    assert store.access_key_id == "A7F39C2E8B1D40FA"
+    assert store.secret_access_key == "mK8yvT4N9wP2xL5qR8sU1vW4zB7eA0dG"
+
+

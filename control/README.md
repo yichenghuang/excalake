@@ -1,69 +1,108 @@
-# excalake Control Dashboard
+# Excalake Control UI
 
-The React + TypeScript frontend dashboard for the **excalake** data platform, built with Vite and designed with volatile, in-memory credential safety.
+The visual frontend dashboard for the **Excalake** personal data warehouse, built with **React**, **TypeScript**, and **Vite**.
 
-## Getting Started
+---
 
-This project uses **Volta** to pin the development environment runtime. It ensures that the exact Node.js and npm versions are automatically activated for consistency across machines.
+## Architecture Overview
+
+The frontend operates as a single-page application (SPA) focused on interactive SQL analysis, lakehouse catalog exploration, and visual data ingestion:
+
+* **Worksheet & Conversation Interface (`QueryTerminal.tsx`)**:
+  A modern, conversational query workspace providing persistent query history within the session, schema autocompletion, execution timers, result preview tables, and the ability to materialize query results into governed Iceberg tables ("Save as Table").
+* **Contextual Accordion Sidebar**:
+  Dual-section sidebar providing an interactive **Table Explorer** (hierarchical tree for catalogs, databases, schemas, and columns) alongside a session **Query History** tracker.
+* **Data Explorer (`DatabaseExplorer.tsx`)**:
+  Deep-dive metadata inspection interface featuring breadcrumb chip navigation, schema column listings, virtualized sample data tables (`VirtualTable.tsx` / AG Grid), and Iceberg snapshot time-travel inspection.
+* **Ingestion Pipelines (`JobBuilder.tsx` & `CSVImport.tsx`)**:
+  Visual pipeline wizards to extract data from external databases (PostgreSQL, MySQL, SQLite) or CSV files and load them into local or Polaris Iceberg tables.
+* **Session Security (`DatabaseSessionContext.tsx`)**:
+  Maintains volatile, in-memory credential state and workspace authorization tokens (`window.__sessionToken`) without writing sensitive connection parameters to disk.
+
+---
+
+## Development Environment Setup
+
+This project uses **Volta** to pin Node.js and **pnpm** as its primary package manager.
 
 ### Prerequisites
 
-Ensure you have [Volta](https://volta.sh/) installed:
+Ensure [Volta](https://volta.sh/) and [pnpm](https://pnpm.io/) are installed:
 ```bash
+# Install Volta (optional, for Node version management)
 curl https://get.volta.sh | bash
+
+# Enable pnpm via Corepack
+corepack enable && corepack prepare pnpm@latest --activate
 ```
 
 ### Installation
 
-1. Navigate to the `control` directory:
-   ```bash
-   cd control
-   ```
-
-2. Install dependencies:
-   ```bash
-   npm install
-   ```
+Navigate to the `control` directory and install dependencies:
+```bash
+cd control
+pnpm install
+```
 
 ### Running the Development Server
 
-Start the development server with Vite:
+Start the local development server:
 ```bash
-npm run dev
+pnpm run dev
 ```
 
-The application will be accessible at [http://localhost:3000](http://localhost:3000).
+The application is served at [http://localhost:3000](http://localhost:3000).
 
-Vite is configured to proxy API requests under `/v1` to the backend compute layer at `http://localhost:8000` automatically.
+* **API Proxying**: Vite is configured in `vite.config.ts` to automatically proxy `/api` and `/app` requests to the compute backend running at `http://localhost:8000`.
 
 ### Building for Production
 
-Compile and bundle the application into static assets:
+Compile and bundle the production assets:
 ```bash
-npm run build
+pnpm run build
 ```
 
-Verify the production build locally:
+The build output is emitted directly into `compute/src/dist/`, allowing the backend Python engine to serve the complete UI when started with `EXCALAKE_UI=true`.
+
+To preview the built production bundle locally:
 ```bash
-npm run preview
+pnpm run preview
 ```
 
 ---
 
 ## Directory Structure
+
 ```
 control/
-├── package.json             # Volta pins (Node.js 22, npm 10) & scripts
-├── tsconfig.json            # TypeScript bundler configuration
-├── vite.config.ts           # Vite server, port, and proxy configuration
-├── index.html               # App mount page
+├── package.json               # Scripts & dependencies (React 18, Vite 5, AG Grid)
+├── pnpm-lock.yaml             # Pinned dependency lockfile
+├── tsconfig.json              # TypeScript compiler settings
+├── vite.config.ts             # Vite server, proxy, and build destination config
+├── index.html                 # Application HTML entry point
+├── openapi.yaml               # Client-side API contract specification
 └── src/
-    ├── main.tsx             # Application bootstrap & Context provider injection
-    ├── App.tsx              # Main entry layout
+    ├── main.tsx               # Application bootstrap
+    ├── App.tsx                # Shell layout & tab switcher
     ├── context/
-    │   └── DatabaseSessionContext.tsx  # In-memory volatile credential state
+    │   └── DatabaseSessionContext.tsx  # In-memory authentication & catalog state
     ├── components/
-    │   └── JobBuilder.tsx   # Polished pipeline form layout & UI logic
+    │   ├── QueryTerminal.tsx          # SQL Worksheet, conversation flow & results
+    │   ├── DatabaseExplorer.tsx       # Table metadata, schemas & snapshots
+    │   ├── VirtualTable.tsx           # Virtualized data grid (AG Grid)
+    │   ├── JobBuilder.tsx             # Database-to-Iceberg ETL pipeline builder
+    │   ├── CSVImport.tsx              # CSV upload and staging interface
+    │   ├── ConnectionPanel.tsx        # Database connector modal
+    │   └── SchemaConfigurePanel.tsx   # Visual column type & watermark selector
     └── services/
-        └── api.ts           # Polymorphic payload mapper & API fetch service
+        ├── api.ts                     # Catalog, database, schema, and storage APIs
+        └── tasks.ts                   # Statement submission & useTaskPolling hook
 ```
+
+---
+
+## Documentation Links
+
+* For the technical documentation index and workflow diagrams, see **[`docs/README.md`](../docs/README.md)**.
+* For backend compute engine setup and abstractions, see **[`compute/README.md`](../compute/README.md)**.
+* For the REST API contract, see **[`compute/openapi.yaml`](../compute/openapi.yaml)**.

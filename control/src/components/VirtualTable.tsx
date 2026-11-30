@@ -216,7 +216,7 @@ export const VirtualTable: React.FC<PaginatedTableProps> = ({ taskId, meta, rowC
           width: 100%;
           position: relative;
           box-sizing: border-box;
-          scrollbar-color: #64748b #e2e8f0;
+          scrollbar-color: #cbd5e1 #f8fafc;
           scrollbar-width: auto;
         }
         .mui-datagrid-column-headers {
@@ -317,64 +317,64 @@ export const VirtualTable: React.FC<PaginatedTableProps> = ({ taskId, meta, rowC
           0%, 100% { opacity: 0.6; }
           50% { opacity: 0.3; }
         }
-        /* Custom Scrollbar: Darker track, medium-dark rounded thumb, and retro arrow buttons */
+        /* Custom Scrollbar: Soft, light track, subtle rounded thumb, and light arrow buttons */
         .mui-datagrid-viewport::-webkit-scrollbar {
-          width: 14px;
-          height: 14px;
+          width: 12px;
+          height: 12px;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-track {
-          background-color: #e2e8f0;
+          background-color: #f8fafc;
           border-radius: 6px;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-thumb {
-          background-color: #64748b;
+          background-color: #cbd5e1;
           border-radius: 6px;
-          border: 2px solid #e2e8f0;
+          border: 2px solid #f8fafc;
           transition: background-color 150ms ease;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-thumb:hover {
-          background-color: #475569;
+          background-color: #94a3b8;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-thumb:active {
-          background-color: #334155;
+          background-color: #64748b;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-corner {
-          background-color: #e2e8f0;
+          background-color: #f8fafc;
         }
 
-        /* Retro / Classic style stepper arrow buttons */
+        /* Subtle stepper arrow buttons with lighter, softer triangles */
         .mui-datagrid-viewport::-webkit-scrollbar-button {
           display: block;
-          width: 14px;
-          height: 14px;
-          background-color: #cbd5e1;
+          width: 12px;
+          height: 12px;
+          background-color: #f8fafc;
           background-repeat: no-repeat;
           background-position: center;
           transition: background-color 150ms ease;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-button:hover {
-          background-color: #94a3b8;
+          background-color: #f1f5f9;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-button:active {
-          background-color: #64748b;
+          background-color: #e2e8f0;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-button:single-button:vertical:decrement {
-          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpolygon points='4,1 7,6 1,6' fill='%23334155'/%3E%3C/svg%3E");
+          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpolygon points='4,1 7,6 1,6' fill='%2394A3B8'/%3E%3C/svg%3E");
           border-top-left-radius: 4px;
           border-top-right-radius: 4px;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-button:single-button:vertical:increment {
-          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpolygon points='1,2 7,2 4,7' fill='%23334155'/%3E%3C/svg%3E");
+          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpolygon points='1,2 7,2 4,7' fill='%2394A3B8'/%3E%3C/svg%3E");
           border-bottom-left-radius: 4px;
           border-bottom-right-radius: 4px;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-button:single-button:horizontal:decrement {
-          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpolygon points='6,1 6,7 1,4' fill='%23334155'/%3E%3C/svg%3E");
+          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpolygon points='6,1 6,7 1,4' fill='%2394A3B8'/%3E%3C/svg%3E");
           border-top-left-radius: 4px;
           border-bottom-left-radius: 4px;
         }
         .mui-datagrid-viewport::-webkit-scrollbar-button:single-button:horizontal:increment {
-          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpolygon points='2,1 7,4 2,7' fill='%23334155'/%3E%3C/svg%3E");
+          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpolygon points='2,1 7,4 2,7' fill='%2394A3B8'/%3E%3C/svg%3E");
           border-top-right-radius: 4px;
           border-bottom-right-radius: 4px;
         }

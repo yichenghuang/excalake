@@ -278,11 +278,11 @@ def test_polaris_append_data_storage_routing():
     assert mock_table.append.called
 
 
-def test_catalog_registry_with_polaris_env():
+def test_catalog_registry_with_polaris_env(tmp_path):
     """
-    Verifies that CatalogRegistry parses and registers a Polaris catalog from EXCALAKE_CATALOG.
+    Verifies that CatalogRegistry parses and registers a Polaris catalog from EXCALAKE_CATALOG_CONFIG.
     """
-    polaris_env = json.dumps([
+    polaris_data = [
         {
             "name": "excalake",
             "type": "pyiceberg",
@@ -301,9 +301,11 @@ def test_catalog_registry_with_polaris_env():
                 }
             }
         }
-    ])
+    ]
+    cfg_file = tmp_path / "polaris_catalog.json"
+    cfg_file.write_text(json.dumps(polaris_data), encoding="utf-8")
 
-    with patch.dict(os.environ, {"EXCALAKE_CATALOG": polaris_env}):
+    with patch.dict(os.environ, {"EXCALAKE_CATALOG_CONFIG": str(cfg_file)}):
         registry = CatalogRegistry()
         assert "polaris_warehouse" in registry.explicit_catalogs
         cat = registry.get_catalog("polaris_warehouse")
@@ -807,6 +809,269 @@ def test_polaris_http_client_thread_safe_concurrent_refresh():
         # All 10 threads received the exact same refreshed token
         assert len(tokens_received) == 10
         assert set(tokens_received) == {"token_version_1"}
+
+
+def test_polaris_discover_catalog_storage():
+    """
+    Verifies that PolarisCatalog reads/discovers existing catalog storage configurations
+    directly from Polaris via GET /catalogs/{warehouse} without pushing/creating catalog configs.
+    """
+    config_file = {
+        "uri": "http://polaris-server:8181/api/catalog",
+        "client_id": "root",
+        "client_secret": "polaris",
+        "warehouse": "local-polaris"
+    }
+    catalog_file = PolarisCatalog.from_config("local-polaris", config_file)
+    catalog_file._http_client._token = "test_token_123"
+
+    mock_discovery_response = {
+        "name": "local-polaris",
+        "type": "INTERNAL",
+        "properties": {
+            "default-base-location": "file:///data/iceberg/hdd"
+        },
+        "storageConfigInfo": {
+            "storageType": "FILE",
+            "allowedLocations": ["file:///data/iceberg/hdd", "file:///data/iceberg/ssd"]
+        }
+    }
+
+    called_methods = []
+
+    def mock_urlopen(req, timeout=10):
+        url = req.full_url
+        method = req.get_method()
+        called_methods.append((method, url))
+        if method == "GET" and "local-polaris" in url:
+            resp = MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps(mock_discovery_response).encode("utf-8")
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = None
+            return resp
+        resp_default = MagicMock()
+        resp_default.status = 200
+        resp_default.read.return_value = b"{}"
+        resp_default.__enter__.return_value = resp_default
+        resp_default.__exit__.return_value = None
+        return resp_default
+
+    with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+        success = catalog_file._discover_management_storage()
+        assert success is True
+        # Verify NO POST calls were made to create catalogs
+        assert not any(m == "POST" and "catalogs" in u for m, u in called_methods)
+        # Verify storage configuration was discovered
+        assert "file:///data/iceberg/hdd" in catalog_file.allowed_locations
+        assert "file:///data/iceberg/ssd" in catalog_file.allowed_locations
+        assert catalog_file.default_base_location == "file:///data/iceberg/hdd"
+
+
+def test_hyphenated_catalog_get_table_source():
+    """
+    Verifies that get_table_source cleanly sanitizes hyphenated catalog names like 'local-polaris'
+    so that SQL AST rewriting via sqlglot does not fail with subtraction parse errors.
+    """
+    import duckdb
+    import pyarrow as pa
+    import sqlglot
+    from sqlglot import exp
+
+    mock_table = MagicMock()
+    mock_table.scan.return_value.to_arrow.return_value = pa.Table.from_pydict({"id": [1, 2], "val": ["a", "b"]})
+
+    catalog = PolarisCatalog.from_config("local-polaris", {
+        "uri": "http://polaris-server:8181/api/catalog",
+        "client_id": "root",
+        "client_secret": "polaris",
+        "warehouse": "local-polaris"
+    })
+
+    with patch.object(catalog, "load_table", return_value=mock_table):
+        conn = duckdb.connect()
+        tbl_src = catalog.get_table_source(conn, "local-polaris.default.public.products", database="default", schema="public")
+
+        # Hyphen must be converted to underscore in registered identifier
+        assert "-" not in tbl_src
+        assert "local_polaris" in tbl_src
+
+        # sqlglot must parse this into exp.Table without syntax/subtraction errors
+        table_node = sqlglot.parse_one(tbl_src, into=exp.Table)
+        assert isinstance(table_node, exp.Table)
+
+        # Querying the registered view in DuckDB must succeed
+        res = conn.execute(f"SELECT COUNT(*) FROM {tbl_src};").fetchone()
+        assert res[0] == 2
+
+        # Direct table name fallback view must also exist
+        res_direct = conn.execute('SELECT COUNT(*) FROM "products";').fetchone()
+        assert res_direct[0] == 2
+        conn.close()
+
+
+def test_polaris_create_table_s3_storage_no_file_prefix():
+    """
+    Verifies that PolarisCatalog.create_table creates tables using clean 's3://...' URIs
+    without prepending 'file://', and strips any accidental 'file://s3://' prefixes.
+    """
+    mock_raw_catalog = MagicMock()
+    mock_raw_catalog.create_table.return_value = MagicMock()
+
+    catalog = PolarisCatalog.from_config("polaris", {
+        "uri": "http://polaris-server:8181/api/catalog",
+        "client_id": "root",
+        "client_secret": "polaris",
+        "warehouse": "polaris",
+        "storage": {
+            "type": "s3",
+            "endpoint": "http://192.168.1.79:8333",
+            "scope": "s3://sw-warehouse"
+        }
+    })
+    catalog._catalog = mock_raw_catalog
+
+    # 1. Test create_table with no explicit location (auto-derived from S3 storage default)
+    schema = MagicMock()
+    catalog.create_table("polaris.default.public.products", schema=schema)
+
+    assert mock_raw_catalog.create_table.called
+    call_args = mock_raw_catalog.create_table.call_args
+    passed_loc = call_args.kwargs.get("location")
+    passed_props = call_args.kwargs.get("properties")
+
+    assert passed_loc == "s3://sw-warehouse/default/public/products"
+    assert "file://" not in passed_loc
+    assert passed_props["write.data.path"] == "s3://sw-warehouse/default/public/products/data"
+    assert "file://" not in passed_props["write.data.path"]
+
+    # 2. Test create_table when accidental 'file://s3://...' is passed
+    mock_raw_catalog.create_table.reset_mock()
+    catalog.create_table(
+        "polaris.default.public.products",
+        schema=schema,
+        location="file://s3://sw-warehouse/default/public/products",
+        properties={"write.data.path": "file://s3://sw-warehouse/default/public/products/data"}
+    )
+    call_args2 = mock_raw_catalog.create_table.call_args
+    passed_loc2 = call_args2.kwargs.get("location")
+    passed_props2 = call_args2.kwargs.get("properties")
+
+    assert passed_loc2 == "s3://sw-warehouse/default/public/products"
+    assert not passed_loc2.startswith("file://")
+    assert passed_props2["write.data.path"] == "s3://sw-warehouse/default/public/products/data"
+    assert not passed_props2["write.data.path"].startswith("file://")
+
+
+def test_polaris_rest_catalog_disables_vended_credentials_for_direct_s3():
+    """
+    Verifies that PolarisRestCatalog automatically suppresses the
+    'X-Iceberg-Access-Delegation: vended-credentials' header when S3 direct credentials
+    are supplied (e.g. for SeaweedFS), preventing Polaris vending errors.
+    """
+    import requests
+    from iceberg import PolarisRestCatalog, PolarisHttpClient
+
+    http_client = MagicMock(spec=PolarisHttpClient)
+    http_client.token = "test_token"
+
+    # With S3 endpoint/keys
+    with patch.object(PolarisRestCatalog, "_fetch_config", return_value=None):
+        cat_s3 = PolarisRestCatalog("polaris_s3", http_client, **{
+            "uri": "http://localhost:8181/api/catalog",
+            "s3.endpoint": "http://192.168.1.79:8333",
+            "s3.access-key-id": "KEY123",
+            "s3.secret-access-key": "SECRET123"
+        })
+        session_s3 = requests.Session()
+        cat_s3._config_headers(session_s3)
+        assert "X-Iceberg-Access-Delegation" not in session_s3.headers
+
+
+def test_pyiceberg_catalog_flexible_list_tables():
+    """
+    Verifies that IcebergCatalog.list_tables accepts:
+      - 1 argument: namespace tuple e.g. ('default', 'public')
+      - 2 arguments: database, schema
+      - 3 arguments: conn, database, schema
+    without raising TypeError: missing required positional arguments.
+    """
+    from iceberg import PyIcebergCatalog
+
+    mock_raw = MagicMock()
+    mock_raw.list_tables.return_value = [("default", "public", "tbl1"), ("default", "public", "tbl2")]
+
+    cat = PyIcebergCatalog(mock_raw, name="local")
+
+    # 1 arg (namespace tuple)
+    res1 = cat.list_tables(("default", "public"))
+    assert res1 == ["tbl1", "tbl2"]
+
+    # 2 args (database, schema)
+    res2 = cat.list_tables("default", "public")
+    assert res2 == ["tbl1", "tbl2"]
+
+    # 3 args (conn, database, schema)
+    conn = MagicMock()
+    res3 = cat.list_tables(conn, "default", "public")
+    assert res3 == ["tbl1", "tbl2"]
+
+
+def test_polaris_warehouses_not_registered_if_not_in_polaris(tmp_path, monkeypatch):
+    """
+    Verifies that if a warehouse in the 'warehouses' array does not exist in Polaris,
+    it is NOT registered into Polaris or Excalake, and no creation requests are sent.
+    """
+    from iceberg import PolarisRestCatalog
+    cfg = {
+        "catalogs": [
+            {
+                "type": "polaris",
+                "config": {
+                    "uri": "http://polaris:8181/api/catalog",
+                    "client_id": "root",
+                    "client_secret": "polaris",
+                    "warehouses": ["existing_warehouse", "missing_warehouse"]
+                }
+            }
+        ]
+    }
+    cfg_file = tmp_path / "catalog.cfg"
+    cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setenv("EXCALAKE_CATALOG", str(cfg_file))
+
+    def mock_urlopen(req, timeout=10):
+        url = req.full_url
+        method = req.get_method()
+        # Assert NO POST requests are sent to create catalogs
+        assert not (method == "POST" and "catalogs" in url)
+        if "oauth/tokens" in url:
+            resp = MagicMock()
+            resp.read.return_value = json.dumps({"access_token": "tok_123", "token_type": "bearer", "expires_in": 3600}).encode()
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = None
+            return resp
+        elif "existing_warehouse" in url:
+            resp = MagicMock()
+            resp.read.return_value = json.dumps({
+                "name": "existing_warehouse",
+                "storageConfigInfo": {"storageType": "FILE", "allowedLocations": ["file:///data/iceberg/hdd"]}
+            }).encode()
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = None
+            return resp
+        else:
+            import urllib.error
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+        with patch.object(PolarisRestCatalog, "_fetch_config", return_value=None):
+            registry = CatalogRegistry()
+            assert "existing_warehouse" in registry.explicit_catalogs
+            assert "missing_warehouse" not in registry.explicit_catalogs
+
+
+
 
 
 

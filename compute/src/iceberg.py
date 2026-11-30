@@ -18,7 +18,7 @@ from pyiceberg.schema import Schema
 
 from state import metadata_db_path, default_warehouse_location, NAMESPACE_TO_SESSION
 from catalog import Catalog
-from storage import default_storage
+from storage import default_storage, get_storage
 
 logger = logging.getLogger("excalake.iceberg")
 
@@ -226,17 +226,45 @@ class PyIcebergCatalog(IcebergCatalog):
         # Symmetrically return exact schemas list cleanly, with NO hardcoded public fallback!
         return sorted(list(schs))
 
-    def list_tables(self, conn, database: str, schema: str) -> List[str]:
-        db_clean = database.lower().strip()
-        sch_clean = schema.lower().strip()
+    def list_tables(self, *args, **kwargs) -> List[str]:
+        """
+        Flexible table listing supporting:
+          - list_tables(conn, database, schema)
+          - list_tables(database, schema)
+          - list_tables(namespace_tuple)
+        """
+        if len(args) == 1:
+            ns = args[0]
+            if isinstance(ns, tuple):
+                parts = ns
+            elif isinstance(ns, str):
+                parts = tuple(ns.split("."))
+            else:
+                parts = ()
+            if len(parts) >= 2:
+                database, schema = parts[-2], parts[-1]
+            elif len(parts) == 1:
+                database, schema = parts[0], "public"
+            else:
+                database, schema = "default", "public"
+        elif len(args) == 2:
+            database, schema = args[0], args[1]
+        elif len(args) >= 3:
+            database, schema = args[1], args[2]
+        else:
+            database = kwargs.get("database", "default")
+            schema = kwargs.get("schema", "public")
+
+        db_clean = str(database).lower().strip()
+        sch_clean = str(schema).lower().strip()
         
         try:
             tbls = self.list_tables_by_namespace((self.name, db_clean, sch_clean))
-        except NoSuchNamespaceError:
+        except Exception:
             try:
                 tbls = self.list_tables_by_namespace((db_clean, sch_clean))
-            except NoSuchNamespaceError:
-                raise
+            except Exception:
+                return []
                 
         return sorted([t[-1] for t in tbls])
 
@@ -273,8 +301,21 @@ class PyIcebergCatalog(IcebergCatalog):
         arrow_tbl = table_obj.scan().to_arrow()
         
         # Symmetrically register the Arrow Table in DuckDB with a process-safe unique reference
-        arrow_reg_name = f"temp_arrow_{resolved_catalog}_{resolved_database}_{resolved_schema}_{resolved_table}"
+        clean_cat = resolved_catalog.replace("-", "_").replace(".", "_")
+        clean_db = resolved_database.replace("-", "_").replace(".", "_")
+        clean_schema = resolved_schema.replace("-", "_").replace(".", "_")
+        clean_tbl = resolved_table.replace("-", "_").replace(".", "_")
+        arrow_reg_name = f"temp_arrow_{clean_cat}_{clean_db}_{clean_schema}_{clean_tbl}"
         conn.register(arrow_reg_name, arrow_tbl)
+
+        # Also register a temporary view with the table name directly for robust un-rewritten fallback
+        try:
+            conn.execute(f'CREATE OR REPLACE TEMP VIEW "{resolved_table}" AS SELECT * FROM {arrow_reg_name};')
+            if clean_tbl != resolved_table:
+                conn.execute(f'CREATE OR REPLACE TEMP VIEW "{clean_tbl}" AS SELECT * FROM {arrow_reg_name};')
+        except Exception:
+            pass
+
         return arrow_reg_name
 
     def describe_table(self, conn, database: str, schema: str, table: str) -> List[Tuple[str, str, bool]]:
@@ -296,9 +337,44 @@ class PyIcebergCatalog(IcebergCatalog):
             logger.warning(f"Iceberg sample fetch failed: {e}")
             return []
 
-    def drop_table(self, conn, database: str, schema: str, table: str) -> None:
-        fq_table_id = f"{self.name}.{database.lower().strip()}.{schema.lower().strip()}.{table.lower().strip()}"
-        self._catalog.drop_table(fq_table_id)
+    def drop_table(self, *args, **kwargs) -> None:
+        """
+        Drops an Iceberg table supporting:
+        - drop_table(identifier)
+        - drop_table(database, schema, table)
+        - drop_table(conn, database, schema, table)
+        """
+        if len(args) == 1:
+            raw_id = args[0]
+            if isinstance(raw_id, (tuple, list)):
+                parts = [str(p).strip() for p in raw_id]
+            else:
+                parts = [p.strip() for p in str(raw_id).split(".") if p.strip()]
+            if len(parts) >= 3 and parts[0].lower() in (self.name, "excalake", "excaflake"):
+                parts = parts[1:]
+            if len(parts) >= 3:
+                database, schema, table = parts[-3], parts[-2], parts[-1]
+            elif len(parts) == 2:
+                database, schema, table = parts[0], "public", parts[1]
+            else:
+                database, schema, table = "default", "public", parts[0]
+        elif len(args) == 3:
+            database, schema, table = args[0], args[1], args[2]
+        elif len(args) >= 4:
+            database, schema, table = args[1], args[2], args[3]
+        else:
+            database = kwargs.get("database", "default")
+            schema = kwargs.get("schema", "public")
+            table = kwargs.get("table", "")
+
+        fq_table_id = f"{self.name}.{str(database).lower().strip()}.{str(schema).lower().strip()}.{str(table).lower().strip()}"
+        try:
+            self._catalog.drop_table(fq_table_id)
+        except Exception:
+            try:
+                self._catalog.drop_table(f"{str(database).lower().strip()}.{str(schema).lower().strip()}.{str(table).lower().strip()}")
+            except Exception as e:
+                logger.warning(f"Failed to drop table '{fq_table_id}': {e}")
 
     def attach(self, conn, db_name: Optional[str] = None) -> str:
         # Symmetrically attach virtual in-memory database namespaces for Iceberg
@@ -580,6 +656,12 @@ class PolarisRestCatalog(RestCatalog):
         self._http_client.attach_to_session(session)
         return session
 
+    def _config_headers(self, session: requests.Session) -> None:
+        super()._config_headers(session)
+        # S3 storage with direct credentials (e.g. SeaweedFS or custom S3) does not use AWS STS credential vending
+        if "s3.endpoint" in self.properties or "s3.access-key-id" in self.properties:
+            session.headers.pop("X-Iceberg-Access-Delegation", None)
+
 
 def ensure_directory_permissions(target_dir: str) -> None:
     """
@@ -596,7 +678,7 @@ class PolarisCatalog(PyIcebergCatalog):
 
     Features:
     - Dedicated OAuth2 Bearer Token authentication via username/password or client_id/client_secret
-      configured in EXCALAKE_CATALOG.
+      configured in EXCALAKE_CATALOG_CONFIG.
     - Automatic token acquisition and token expiration tracking.
     - Multi-location support for data ingestion across allowed storage paths (e.g. HDD, SSD, S3).
     - Storage location resolution, allowed-location validation, and table creation routing.
@@ -649,9 +731,14 @@ class PolarisCatalog(PyIcebergCatalog):
         allowed_locs_input = allowed_locations if allowed_locations is not None else (
             self._config.get("allowed_locations") or self._config.get("allowed-locations") or self._config.get("allowed_storage_locations")
         )
+        if isinstance(storage_input, dict) and not allowed_locs_input and "locations" in storage_input:
+            allowed_locs_input = storage_input.get("locations")
+
         default_loc_input = default_base_location if default_base_location is not None else (
             self._config.get("default_base_location") or self._config.get("default-base-location")
         )
+        if isinstance(storage_input, dict) and not default_loc_input:
+            default_loc_input = storage_input.get("default_base_location") or storage_input.get("default-base-location")
 
         self._storage_map: Dict[str, Dict[str, Any]] = {}
         self._storage_list: List[Dict[str, Any]] = []
@@ -745,22 +832,18 @@ class PolarisCatalog(PyIcebergCatalog):
             self._bearer_token = self._http_client.token
             self._token_expires_at = self._http_client.token_expires_at
 
-            # 2. Initialize PyIceberg RestCatalog reusing the acquired Bearer token
+            # 2. Discover allowed locations and storage configuration directly from Polaris Management API
+            discovered = self._discover_management_storage()
+            if not discovered and not self._storage_list:
+                raise ConnectionError(f"Catalog / warehouse '{self._warehouse}' does not exist in Apache Polaris.")
+
+            # 3. Initialize PyIceberg RestCatalog reusing the acquired Bearer token
             try:
                 raw_cat = self._init_rest_catalog()
                 self._catalog = raw_cat
             except Exception as init_err:
                 logger.warning(f"PyIceberg RestCatalog initialization for Polaris '{self.name}' deferred: {init_err}")
                 self._catalog = None
-
-            # 3. Discover allowed locations and storage configuration via Polaris Management API if not explicitly configured
-            if not self._storage_list:
-                discovered = self._discover_management_storage()
-                if not discovered and not self._storage_list:
-                    self._normalize_multi_locations(None, None, None)
-
-            # 4. Automatically ensure write delegation & table creation privileges in Polaris
-            self._ensure_polaris_privileges()
 
             self._is_connected = True
             self._connection_error = None
@@ -823,10 +906,9 @@ class PolarisCatalog(PyIcebergCatalog):
                                 if str(cat.get("name", "")).lower().strip() == self._warehouse.lower().strip():
                                     catalog_obj = cat
                                     break
-                            if not catalog_obj and data["catalogs"]:
-                                catalog_obj = data["catalogs"][0]
                         elif "name" in data or "storageConfigInfo" in data:
-                            catalog_obj = data
+                            if not data.get("name") or str(data.get("name", "")).lower().strip() == self._warehouse.lower().strip():
+                                catalog_obj = data
 
                     if catalog_obj:
                         storage_info = catalog_obj.get("storageConfigInfo") or {}
@@ -834,7 +916,7 @@ class PolarisCatalog(PyIcebergCatalog):
                         props = catalog_obj.get("properties") or {}
                         default_loc = props.get("default-base-location")
 
-                        if allowed_locs:
+                        if allowed_locs or default_loc:
                             self._normalize_multi_locations(
                                 storage_input=None,
                                 allowed_locs_input=allowed_locs,
@@ -847,46 +929,6 @@ class PolarisCatalog(PyIcebergCatalog):
                 continue
 
         return False
-
-    def _ensure_polaris_privileges(self) -> None:
-        """
-        Automatically ensures that the catalog_admin role in Polaris has
-        CATALOG_MANAGE_CONTENT and TABLE_CREATE privileges so tables can be
-        created and written to with write delegation.
-        """
-        active_tok = self.token
-        if not self._uri or not active_tok:
-            return
-
-        base_url = self._uri.split("/api/catalog")[0].rstrip("/")
-        grant_url = f"{base_url}/api/management/v1/catalogs/{self._warehouse}/catalog-roles/catalog_admin/grants"
-
-        for priv in ["CATALOG_MANAGE_CONTENT", "TABLE_CREATE"]:
-            payload = json.dumps({"type": "catalog", "privilege": priv}).encode("utf-8")
-            req = urllib.request.Request(
-                grant_url,
-                data=payload,
-                headers={
-                    "Authorization": f"Bearer {self.token}",
-                    "Content-Type": "application/json"
-                },
-                method="PUT"
-            )
-            try:
-                try:
-                    resp_ctx = urllib.request.urlopen(req, timeout=5)
-                except urllib.error.HTTPError as http_err:
-                    if http_err.code == 401:
-                        new_tok = self._http_client.refresh_token()
-                        req.headers["Authorization"] = f"Bearer {new_tok}"
-                        resp_ctx = urllib.request.urlopen(req, timeout=5)
-                    else:
-                        raise
-
-                with resp_ctx:
-                    pass
-            except Exception as e:
-                logger.debug(f"Polaris privilege grant '{priv}' check: {e}")
 
     @property
     def allowed_locations(self) -> List[str]:
@@ -962,9 +1004,33 @@ class PolarisCatalog(PyIcebergCatalog):
         if active_tok:
             catalog_props["token"] = active_tok
 
-        # Pass S3 object store properties to PyIceberg RestCatalog if configured
+        # Pass S3 object store properties to PyIceberg RestCatalog if configured or discovered
         storage_cfg = self._config.get("storage")
+        s3_store = None
         if isinstance(storage_cfg, dict) and storage_cfg.get("type") == "s3":
+            s3_store = get_storage(storage_cfg.get("scope") or storage_cfg.get("location") or "s3://")
+        elif self._default_base_location and self._default_base_location.startswith("s3://"):
+            s3_store = get_storage(self._default_base_location)
+        elif self._allowed_locations:
+            for al in self._allowed_locations:
+                if al.startswith("s3://"):
+                    s3_store = get_storage(al)
+                    break
+
+        if s3_store and s3_store.storage_type == "s3":
+            if s3_store.endpoint_url:
+                catalog_props["s3.endpoint"] = s3_store.endpoint_url
+            if s3_store.access_key_id:
+                catalog_props["s3.access-key-id"] = s3_store.access_key_id
+            if s3_store.secret_access_key:
+                catalog_props["s3.secret-access-key"] = s3_store.secret_access_key
+            if s3_store.region:
+                catalog_props["s3.region"] = s3_store.region
+            if s3_store.url_style == "path":
+                catalog_props["s3.path-style-access"] = "true"
+            if s3_store.use_ssl is not None:
+                catalog_props["s3.ssl.enabled"] = "true" if s3_store.use_ssl else "false"
+        elif isinstance(storage_cfg, dict) and storage_cfg.get("type") == "s3":
             endpoint = storage_cfg.get("endpoint") or storage_cfg.get("endpoint_url")
             if endpoint:
                 catalog_props["s3.endpoint"] = endpoint
@@ -1013,10 +1079,25 @@ class PolarisCatalog(PyIcebergCatalog):
         parsed_entries: List[Dict[str, Any]] = []
 
         if isinstance(storage_input, dict):
-            if "type" in storage_input and isinstance(storage_input["type"], str):
-                s_type = storage_input.get("type", "s3")
+            s_type = storage_input.get("type", "filesystem")
+            if "locations" in storage_input and isinstance(storage_input["locations"], list):
+                for loc in storage_input["locations"]:
+                    loc_str = str(loc)
+                    clean_path = loc_str.replace("file://", "").rstrip("/")
+                    alias = os.path.basename(clean_path) or "storage"
+                    parsed_entries.append({"name": alias, "type": s_type, "location": loc_str, "config": storage_input})
+            elif "location" in storage_input:
+                loc = storage_input.get("location")
+                clean_path = str(loc).replace("file://", "").rstrip("/")
+                alias = storage_input.get("name") or os.path.basename(clean_path) or "storage"
+                parsed_entries.append({"name": alias, "type": s_type, "location": loc, "config": storage_input})
+            elif s_type == "s3":
                 loc = storage_input.get("scope") or storage_input.get("location") or "s3://warehouse"
-                alias = storage_input.get("name") or (str(loc).replace("s3://", "").split("/")[0] if str(loc).startswith("s3://") else "storage")
+                alias = storage_input.get("name") or (str(loc).replace("s3://", "").split("/")[0] if str(loc).startswith("s3://") else "s3")
+                parsed_entries.append({"name": alias, "type": s_type, "location": loc, "config": storage_input})
+            elif "type" in storage_input and isinstance(storage_input["type"], str):
+                loc = storage_input.get("scope") or storage_input.get("location") or "./data"
+                alias = storage_input.get("name") or "storage"
                 parsed_entries.append({"name": alias, "type": s_type, "location": loc, "config": storage_input})
             else:
                 for key, val in storage_input.items():
@@ -1137,6 +1218,9 @@ class PolarisCatalog(PyIcebergCatalog):
         target_clean = target.strip()
         target_lower = target_clean.lower()
 
+        if target_lower == self.name.lower():
+            return self._default_base_location
+
         if target_lower in self._storage_map:
             return self._storage_map[target_lower]["location"]
 
@@ -1183,9 +1267,22 @@ class PolarisCatalog(PyIcebergCatalog):
         Strips catalog prefix from 4-tier naming and auto-creates hierarchical parent namespaces.
         """
         if not self._catalog:
-            raise ConnectionError(f"Polaris catalog '{self.name}' underlying REST catalog is not connected.")
+            try:
+                self.connect()
+            except Exception as e:
+                logger.warning(f"Failed to auto-reconnect Polaris catalog '{self.name}': {e}")
+        if not self._catalog:
+            raise ConnectionError(
+                f"Polaris catalog '{self.name}' underlying REST catalog is not connected: "
+                f"{self._connection_error or 'initialization error'}"
+            )
 
         props = dict(properties or {})
+
+        if location and location.startswith("file://s3://"):
+            location = location[7:]
+        if props.get("write.data.path") and str(props["write.data.path"]).startswith("file://s3://"):
+            props["write.data.path"] = str(props["write.data.path"])[7:]
 
         parts = [p.strip() for p in identifier.split(".") if p.strip()]
         if len(parts) >= 4 and parts[0].lower() in (self.name, "excalake", "excaflake"):
@@ -1235,7 +1332,15 @@ class PolarisCatalog(PyIcebergCatalog):
         to standard NoSuchTableError so callers can reliably detect missing tables.
         """
         if not self._catalog:
-            raise ConnectionError(f"Polaris catalog '{self.name}' underlying REST catalog is not connected.")
+            try:
+                self.connect()
+            except Exception as e:
+                logger.warning(f"Failed to auto-reconnect Polaris catalog '{self.name}': {e}")
+        if not self._catalog:
+            raise ConnectionError(
+                f"Polaris catalog '{self.name}' underlying REST catalog is not connected: "
+                f"{self._connection_error or 'initialization error'}"
+            )
 
         if isinstance(identifier, (tuple, list)):
             identifier_str = ".".join(identifier)
@@ -1464,7 +1569,7 @@ class PolarisCatalog(PyIcebergCatalog):
     @classmethod
     def from_config(cls, name: str, config: Dict[str, Any]) -> "PolarisCatalog":
         """
-        Convenience factory to initialize a PolarisCatalog from an EXCALAKE_CATALOG config block.
+        Convenience factory to initialize a PolarisCatalog from an EXCALAKE_CATALOG_CONFIG config block.
         """
         return cls(name=name, config=config)
 
@@ -1486,34 +1591,127 @@ def create_iceberg_catalog(name: str = "excalake") -> IcebergCatalog:
 class CatalogRegistry:
     """
     Symmetrically manages multiple active catalogs (PostgreSQL, MySQL, Iceberg) by name.
-    Pre-loads and caches all multi-catalog definitions configured under EXCALAKE_CATALOG.
+    Pre-loads and caches all multi-catalog definitions configured under EXCALAKE_CATALOG_CONFIG.
     """
     def __init__(self):
         self._catalogs: Dict[str, Catalog] = {}
         self.explicit_catalogs: List[str] = []
-        # Symmetrically parse and register all predefined Iceberg catalogs from EXCALAKE_CATALOG on startup!
+        # Symmetrically parse and register all predefined Iceberg catalogs from EXCALAKE_CATALOG_CONFIG on startup!
         self._initialize_predefined_catalogs()
 
     def register_catalog(self, name: str, catalog: Catalog) -> None:
         self._catalogs[name.lower().strip()] = catalog
 
     def _initialize_predefined_catalogs(self) -> None:
-        catalog_env_str = os.environ.get("EXCALAKE_CATALOG")
-        if not catalog_env_str or not catalog_env_str.strip():
+        config_env = os.environ.get("EXCALAKE_CATALOG") or os.environ.get("EXCALAKE_CATALOG_CONFIG")
+        if not config_env and os.path.exists("catalog.cfg"):
+            config_env = "catalog.cfg"
+        elif not config_env and os.path.exists(os.path.join(COMPUTE_DIR, "catalog.cfg")):
+            config_env = os.path.join(COMPUTE_DIR, "catalog.cfg")
+
+        parsed_config = None
+
+        if config_env and config_env.strip():
+            clean_str = config_env.strip()
+            # If provided as inline JSON string (e.g. in test fixtures or env):
+            if clean_str.startswith("{") or clean_str.startswith("["):
+                try:
+                    parsed_config = json.loads(clean_str)
+                except Exception as json_err:
+                    logger.error(f"Failed to parse EXCALAKE_CATALOG inline JSON: {json_err}. Initializing default 'excalake' SQLite catalog instead.")
+                    parsed_config = {"name": "excalake", "type": "pyiceberg", "config": {}}
+            else:
+                # Provided as file path (e.g. catalog.cfg)
+                if not os.path.exists(clean_str):
+                    logger.error(
+                        f"EXCALAKE_CATALOG configuration file not found: '{clean_str}'. "
+                        f"Initializing default 'excalake' SQLite catalog instead."
+                    )
+                    parsed_config = {"name": "excalake", "type": "pyiceberg", "config": {}}
+                elif not os.path.isfile(clean_str):
+                    logger.error(
+                        f"EXCALAKE_CATALOG configuration path is not a file: '{clean_str}'. "
+                        f"Initializing default 'excalake' SQLite catalog instead."
+                    )
+                    parsed_config = {"name": "excalake", "type": "pyiceberg", "config": {}}
+                else:
+                    try:
+                        with open(clean_str, "r", encoding="utf-8") as f:
+                            parsed_config = json.load(f)
+                    except json.JSONDecodeError as json_err:
+                        logger.error(
+                            f"Failed to parse EXCALAKE_CATALOG JSON file '{clean_str}': {json_err}. "
+                            f"Initializing default 'excalake' SQLite catalog instead."
+                        )
+                        parsed_config = {"name": "excalake", "type": "pyiceberg", "config": {}}
+                    except Exception as file_err:
+                        logger.error(
+                            f"Error reading EXCALAKE_CATALOG file '{clean_str}': {file_err}. "
+                            f"Initializing default 'excalake' SQLite catalog instead."
+                        )
+                        parsed_config = {"name": "excalake", "type": "pyiceberg", "config": {}}
+        else:
             # Symmetrically fallback to default single PyIceberg catalog configuration
-            catalog_env_str = '{"name": "excalake", "type": "pyiceberg", "config": {}}'
-            
-        try:
-            parsed_config = json.loads(catalog_env_str)
-        except Exception as parse_err:
-            logger.warning(f"Failed to parse EXCALAKE_CATALOG configuration JSON: {parse_err}. Initializing default 'excalake' SQLite catalog instead.")
             parsed_config = {"name": "excalake", "type": "pyiceberg", "config": {}}
-            
-        # Standardize single-dict and multi-dict array formats
-        if isinstance(parsed_config, dict):
-            catalog_list = [parsed_config]
+
+        # Recursively expand environment variables like ${S3_SW_ACCESS_KEY} or $VAR
+        def expand_env_vars(obj: Any) -> Any:
+            if isinstance(obj, str):
+                import re
+                return re.sub(
+                    r"\$\{([A-Za-z0-9_]+)\}|\$([A-Za-z0-9_]+)",
+                    lambda m: os.environ.get(m.group(1) or m.group(2), m.group(0)),
+                    obj
+                )
+            elif isinstance(obj, dict):
+                return {k: expand_env_vars(v) for k, v in obj.items()}
+            elif isinstance(obj, list):
+                return [expand_env_vars(item) for item in obj]
+            return obj
+
+        parsed_config = expand_env_vars(parsed_config)
+
+        # 1. Process top-level storages block (generic S3 object stores)
+        raw_storages = parsed_config.get("storages", []) if isinstance(parsed_config, dict) else []
+        for s_def in raw_storages:
+            if not isinstance(s_def, dict):
+                continue
+            s_type = str(s_def.get("type", "")).lower().strip()
+            if s_type == "s3":
+                prefixes = s_def.get("prefixes")
+                if not prefixes:
+                    if s_def.get("scope"):
+                        prefixes = [s_def["scope"]]
+                    elif s_def.get("prefix"):
+                        prefixes = [s_def["prefix"]]
+                    elif s_def.get("bucket"):
+                        prefixes = [f"s3://{s_def['bucket']}"]
+                    else:
+                        prefixes = ["s3://warehouse"]
+
+                for pfx in prefixes:
+                    single_storage_cfg = dict(s_def)
+                    single_storage_cfg["scope"] = pfx
+                    clean_name = pfx.replace("s3://", "").replace("/", "_").replace("-", "_").strip("_")
+                    sec_name = f"s3_{clean_name}"
+                    try:
+                        from storage import register_s3_storage, generate_duckdb_s3_secret_sql
+                        register_s3_storage(single_storage_cfg, catalog_name=clean_name)
+                        secret_sql = generate_duckdb_s3_secret_sql(single_storage_cfg, secret_name=sec_name)
+                        if secret_sql:
+                            from state import db_instance
+                            db_instance.execute(secret_sql)
+                            logger.info(f"Dynamically generated and executed DuckDB CREATE TEMPORARY SECRET for S3 prefix '{pfx}'.")
+                    except Exception as s3_err:
+                        logger.warning(f"Failed to register storage for S3 prefix '{pfx}': {s3_err}")
+
+        # 2. Process catalogs block
+        if isinstance(parsed_config, dict) and "catalogs" in parsed_config:
+            catalog_list = parsed_config["catalogs"]
         elif isinstance(parsed_config, list):
             catalog_list = parsed_config
+        elif isinstance(parsed_config, dict):
+            catalog_list = [parsed_config]
         else:
             logger.warning("EXCALAKE_CATALOG JSON configuration must be a dictionary or a list of dictionaries. Falling back.")
             catalog_list = [{"name": "excalake", "type": "pyiceberg", "config": {}}]
@@ -1521,44 +1719,109 @@ class CatalogRegistry:
         for cat_def in catalog_list:
             if not isinstance(cat_def, dict):
                 continue
-            cat_name = cat_def.get("name", "excalake").lower().strip()
             cat_type = cat_def.get("type", "pyiceberg").lower().strip()
             cat_config = cat_def.get("config", {})
-            
-            try:
-                # Symmetrically record explicitly configured catalog name
-                self.explicit_catalogs.append(cat_name)
 
-                # Parse and register S3 storage configuration if present
-                storage_raw = cat_config.get("storage")
-                s3_configs = []
-                if isinstance(storage_raw, dict):
-                    if str(storage_raw.get("type", "")).lower() == "s3":
-                        s3_configs.append(storage_raw)
-                elif isinstance(storage_raw, list):
-                    for item in storage_raw:
-                        if isinstance(item, dict) and str(item.get("type", "")).lower() == "s3":
-                            s3_configs.append(item)
+            # Parse and register S3 storage configuration inside catalog if present (backward-compatibility)
+            storage_raw = cat_config.get("storage")
+            s3_configs = []
+            if isinstance(storage_raw, dict):
+                if str(storage_raw.get("type", "")).lower() == "s3":
+                    s3_configs.append(storage_raw)
+            elif isinstance(storage_raw, list):
+                for item in storage_raw:
+                    if isinstance(item, dict) and str(item.get("type", "")).lower() == "s3":
+                        s3_configs.append(item)
 
-                for s3_item in s3_configs:
+            for s3_item in s3_configs:
+                try:
+                    from storage import register_s3_storage, generate_duckdb_s3_secret_sql
+                    s_name = cat_def.get("name", "storage").lower().strip()
+                    register_s3_storage(s3_item, catalog_name=s_name)
+                    secret_sql = generate_duckdb_s3_secret_sql(s3_item, secret_name=f"s3_{s_name}")
+                    if secret_sql:
+                        from state import db_instance
+                        db_instance.execute(secret_sql)
+                        logger.info(f"Dynamically generated and executed DuckDB CREATE TEMPORARY SECRET for catalog '{s_name}'.")
+                except Exception as s3_err:
+                    logger.warning(f"Failed to configure S3 storage secret: {s3_err}")
+
+            if cat_type == "polaris":
+                # Check for warehouses list in new schema format
+                warehouses = cat_config.get("warehouses")
+                if isinstance(warehouses, list) and warehouses:
+                    for wh in warehouses:
+                        wh_clean = str(wh).lower().strip()
+                        cfg_copy = dict(cat_config)
+                        cfg_copy["warehouse"] = wh_clean
+                        try:
+                            cat_instance = PolarisCatalog.from_config(name=wh_clean, config=cfg_copy)
+                            if cat_instance.is_connected:
+                                self.explicit_catalogs.append(wh_clean)
+                                self.register_catalog(wh_clean, cat_instance)
+                                if wh_clean == "excalake":
+                                    self.register_catalog("excaflake", cat_instance)
+                            else:
+                                logger.info(f"Skipping Polaris catalog warehouse '{wh_clean}': not found in Polaris.")
+                        except Exception as init_err:
+                            logger.error(f"Failed to initialize Polaris catalog warehouse '{wh_clean}': {init_err}")
+                elif cat_def.get("name") and cat_def.get("name") != "polaris":
+                    cat_name = cat_def.get("name").lower().strip()
                     try:
-                        from storage import register_s3_storage, generate_duckdb_s3_secret_sql
-                        register_s3_storage(s3_item, catalog_name=cat_name)
-                        secret_sql = generate_duckdb_s3_secret_sql(s3_item, secret_name=f"s3_{cat_name}")
-                        if secret_sql:
-                            from state import db_instance
-                            db_instance.execute(secret_sql)
-                            logger.info(f"Dynamically generated and executed DuckDB CREATE TEMPORARY SECRET for catalog '{cat_name}'.")
-                    except Exception as s3_err:
-                        logger.warning(f"Failed to configure S3 storage secret for catalog '{cat_name}': {s3_err}")
-                
-                # Symmetrically instantiate the concrete Catalog subclass!
-                if cat_type == "pyiceberg":
+                        self.explicit_catalogs.append(cat_name)
+                        cat_instance = PolarisCatalog.from_config(name=cat_name, config=cat_config)
+                        self.register_catalog(cat_name, cat_instance)
+                        if cat_name == "excalake":
+                            self.register_catalog("excaflake", cat_instance)
+                    except Exception as init_err:
+                        logger.error(f"Failed to initialize Polaris catalog '{cat_name}': {init_err}")
+                else:
+                    # Dynamically discover all existing catalogs defined in Polaris
+                    discovered_catalogs = []
+                    polaris_uri = cat_config.get("uri")
+                    if polaris_uri:
+                        try:
+                            temp_cat = PolarisCatalog.from_config(name="temp", config=cat_config)
+                            if temp_cat.token:
+                                base_url = polaris_uri.split("/api/catalog")[0].rstrip("/")
+                                req = urllib.request.Request(
+                                    f"{base_url}/api/management/v1/catalogs",
+                                    headers={"Authorization": f"Bearer {temp_cat.token}", "Accept": "application/json"}
+                                )
+                                with urllib.request.urlopen(req, timeout=5) as resp:
+                                    data = json.loads(resp.read().decode())
+                                    discovered_catalogs = [c.get("name") for c in data.get("catalogs", []) if c.get("name")]
+                        except Exception:
+                            pass
+
+                    if not discovered_catalogs:
+                        fallback_name = cat_def.get("name") or cat_config.get("warehouse") or "polaris"
+                        discovered_catalogs = [fallback_name]
+
+                    for wh_name in discovered_catalogs:
+                        wh_clean = str(wh_name).lower().strip()
+                        cfg_copy = dict(cat_config)
+                        cfg_copy["warehouse"] = wh_clean
+                        try:
+                            cat_instance = PolarisCatalog.from_config(name=wh_clean, config=cfg_copy)
+                            if cat_instance.is_connected:
+                                self.explicit_catalogs.append(wh_clean)
+                                self.register_catalog(wh_clean, cat_instance)
+                                if wh_clean == "excalake":
+                                    self.register_catalog("excaflake", cat_instance)
+                            else:
+                                logger.info(f"Skipping Polaris catalog '{wh_clean}': not found in Polaris.")
+                        except Exception as init_err:
+                            logger.error(f"Failed to initialize Polaris catalog '{wh_clean}': {init_err}")
+
+            elif cat_type == "pyiceberg":
+                cat_name = cat_def.get("name", "excalake").lower().strip()
+                try:
+                    self.explicit_catalogs.append(cat_name)
                     os.makedirs(os.path.dirname(metadata_db_path), exist_ok=True)
                     storage_raw = cat_config.get("storage", [])
                     storage_config = []
                     
-                    # Symmetrically normalize various storage input structures dynamically:
                     if isinstance(storage_raw, dict):
                         if "locations" in storage_raw:
                             s_type = storage_raw.get("type", "filesystem")
@@ -1580,7 +1843,6 @@ class CatalogRegistry:
                             elif isinstance(item, str):
                                 storage_config.append({"type": "filesystem", "location": item})
                     
-                    # Compute the base SQLite warehouse location from the first storage config
                     if storage_config:
                         first_storage = storage_config[0]
                         if isinstance(first_storage, str):
@@ -1602,22 +1864,13 @@ class CatalogRegistry:
                     cat_instance = PyIcebergCatalog(raw_cat, name=cat_name, storage=storage_config)
                     self.register_catalog(cat_name, cat_instance)
                     
-                    # Symmetrically backward-compatibility fallback registrations
                     if cat_name == "excalake":
                         self.register_catalog("excaflake", cat_instance)
-                        
-                elif cat_type == "polaris":
-                    # Symmetrically instantiate PolarisCatalog with Bearer token authentication and multi-location storage
-                    cat_instance = PolarisCatalog.from_config(name=cat_name, config=cat_config)
-                    self.register_catalog(cat_name, cat_instance)
-                    
-                    if cat_name == "excalake":
-                        self.register_catalog("excaflake", cat_instance)
-                    
-                else:
-                    logger.warning(f"Unsupported catalog type '{cat_type}' for catalog '{cat_name}' in EXCALAKE_CATALOG.")
-            except Exception as init_err:
-                logger.error(f"Failed to initialize catalog '{cat_name}' (type: {cat_type}): {init_err}")
+                except Exception as init_err:
+                    logger.error(f"Failed to initialize PyIceberg catalog '{cat_name}': {init_err}")
+            else:
+                cat_name = cat_def.get("name", "unknown")
+                logger.warning(f"Unsupported catalog type '{cat_type}' for catalog '{cat_name}' in EXCALAKE_CATALOG.")
 
         # Symmetrically guarantee "excalake" and "excaflake" are always registered to prevent any cold-start errors
         # Map them directly to a local pyiceberg catalog if available, else first explicitly configured catalog

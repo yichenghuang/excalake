@@ -69,20 +69,9 @@ export async function cancelTask(taskId: string): Promise<void> {
   }
 }
 
-export async function deleteTask(taskId: string, options?: { keepalive?: boolean }): Promise<void> {
-  const url = `/api/v1/tasks/${taskId}`;
-  if (options?.keepalive) {
-    // Symmetrically, we MUST use fetch with method: 'DELETE' and keepalive: true!
-    // Since navigator.sendBeacon is spec-limited to POST only, it is incompatible with our DELETE task release endpoint.
-    await fetch(url, { method: 'DELETE', keepalive: true }).catch(() => {});
-    return;
-  }
-  const response = await fetch(url, {
-    method: 'DELETE',
-  });
-  if (!response.ok) {
-    throw new Error('Failed to delete task');
-  }
+/** @deprecated Temporary table deletion is deprecated. Query results are cached as Parquet files managed by the backend. */
+export async function deleteTask(_taskId: string, _options?: { keepalive?: boolean }): Promise<void> {
+  // Deprecated: No DELETE API call needed.
 }
 
 export async function fetchTaskResults(

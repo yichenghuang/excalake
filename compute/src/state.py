@@ -102,8 +102,31 @@ def load_env_file(path: str):
     except Exception as e:
         print(f"Warning: Failed to load .env file manually: {e}")
 
-# Load environment files
+def load_bashrc_env():
+    """
+    Symmetrically loads environment variables exported in ~/.bashrc
+    (e.g. S3_SW_ACCESS_KEY, S3_SW_SECRET_KEY, POLARIS_CLIENT_ID, POLARIS_CLIENT_SECRET)
+    if not already present in os.environ.
+    """
+    bashrc_path = os.path.expanduser("~/.bashrc")
+    if os.path.exists(bashrc_path):
+        import re
+        try:
+            with open(bashrc_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("export "):
+                        m = re.match(r"^export\s+([A-Za-z0-9_]+)=(?:[\"']?(.*?)[\"']?)$", line)
+                        if m:
+                            k, v = m.group(1), m.group(2)
+                            if k not in os.environ:
+                                os.environ[k] = v
+        except Exception:
+            pass
+
+# Load environment files and user bashrc exports
 load_env_file(os.path.join(COMPUTE_DIR, ".env"))
+load_bashrc_env()
 
 # Persistent global DuckDB database connector
 db_instance = duckdb.connect(database=":memory:")
@@ -131,6 +154,29 @@ else:
 # Create parent folder for metadata database cleanly on startup
 os.makedirs(os.path.dirname(metadata_db_path), exist_ok=True)
 os.makedirs(warehouse_dir_path, exist_ok=True)
+
+# --- Cache Directory & DuckDB Spill Setup ---
+cache_env = os.environ.get("EXCALAKE_CACHE")
+if cache_env:
+    CACHE_BASE = os.path.abspath(cache_env)
+else:
+    default_cache = "/data/.cache"
+    try:
+        os.makedirs(default_cache, exist_ok=True)
+        CACHE_BASE = default_cache
+    except Exception:
+        CACHE_BASE = os.path.join(EXCALAKE_ROOT_ABS, "data", ".cache")
+
+QUERIES_DIR = os.path.join(CACHE_BASE, "queries")
+SPILL_DIR = os.path.join(CACHE_BASE, "spill")
+
+os.makedirs(QUERIES_DIR, exist_ok=True)
+os.makedirs(SPILL_DIR, exist_ok=True)
+
+try:
+    db_instance.execute(f"PRAGMA temp_directory = '{SPILL_DIR}';")
+except Exception as e:
+    print(f"Warning: Failed to set DuckDB temp_directory pragma: {e}")
 
 # --- 2. Fall back to previous parsing of EXCALASK_STORAGE (Nested Dict with Locations & Keys) ---
 # Default global excalake storage database mapping to './data'

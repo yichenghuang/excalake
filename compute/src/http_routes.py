@@ -15,8 +15,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from pydantic import ValidationError
 
+import pyarrow.parquet as pq
 from config import StatementRequest, JobConfigPayload, OpenNamespaceRequest, CloseNamespaceRequest, logger
-from state import ALL_TASKS, ACTIVE_CONNECTIONS, SESSION_CACHE, NAMESPACE_TO_SESSION, COMPUTE_DIR, metadata_db_path, tasks_lock, task_executor
+from state import ALL_TASKS, ACTIVE_CONNECTIONS, SESSION_CACHE, NAMESPACE_TO_SESSION, COMPUTE_DIR, metadata_db_path, tasks_lock, task_executor, QUERIES_DIR, SPILL_DIR
 from pyiceberg.exceptions import NoSuchTableError, NoSuchNamespaceError, NamespaceAlreadyExistsError, RESTError
 from lakehouse import arrow_to_iceberg_schema
 from iceberg import catalog_manager, create_iceberg_catalog
@@ -328,13 +329,127 @@ def append_with_storage_routing(table, arrow_table, storage_key: str, snapshot_p
     and property updates committed on an Iceberg transaction.
     Delegates to storage abstraction.
     """
-    default_storage.append_to_iceberg(
+    target_location = storage_key
+    if catalog:
+        if hasattr(catalog, "resolve_storage_location"):
+            try:
+                target_location = catalog.resolve_storage_location(storage_key)
+            except Exception:
+                pass
+        elif hasattr(catalog, "default_base_location") and catalog.default_base_location:
+            target_location = catalog.default_base_location
+
+    target_storage = get_storage(target_location)
+    target_storage.append_to_iceberg(
         table=table,
         arrow_table=arrow_table,
-        target_storage_key=storage_key,
+        target_storage_key=target_location,
         snapshot_properties=snapshot_properties,
         catalog=catalog
     )
+
+def check_single_parquet_bypass(sql: str, selected_catalog: str, selected_database: str, selected_schema: str) -> Optional[str]:
+    """
+    Checks if incoming SQL matches SELECT * or projection queries like SELECT col1, col2
+    FROM <table_identifier> without any WHERE, JOIN, GROUP BY, or HAVING.
+    If <table_identifier> resolves to a SINGLE local Parquet file, returns its absolute path for zero-copy read.
+    Otherwise returns None.
+    """
+    try:
+        import sqlglot
+        from sqlglot import exp
+
+        parsed = sqlglot.parse_one(sql)
+        if not isinstance(parsed, exp.Select):
+            return None
+
+        # Disallow WHERE (filter), JOIN, GROUP BY, HAVING, ORDER BY, DISTINCT, LIMIT, or Aggregate Functions
+        if (
+            parsed.args.get("where")
+            or parsed.args.get("joins")
+            or parsed.args.get("group")
+            or parsed.args.get("having")
+            or parsed.args.get("order")
+            or parsed.args.get("distinct")
+            or parsed.args.get("limit")
+            or list(parsed.find_all(exp.AggFunc))
+        ):
+            return None
+
+        # Must have at least one expression in SELECT
+        if not parsed.expressions:
+            return None
+
+        # Check for read_parquet function call
+        for rp in parsed.find_all(exp.ReadParquet):
+            if rp.expressions:
+                lit = rp.expressions[0].this
+                if isinstance(lit, str) and lit.endswith(".parquet") and "*" not in lit:
+                    clean = lit.replace("file://", "").strip()
+                    if os.path.isfile(clean):
+                        return os.path.abspath(clean)
+
+        tables = list(parsed.find_all(exp.Table))
+        if len(tables) != 1:
+            return None
+
+        table_node = tables[0]
+        # Check if table node itself is a literal string pointing to a parquet file
+        if isinstance(table_node.this, exp.Literal):
+            lit = table_node.this.this
+            if isinstance(lit, str) and lit.endswith(".parquet") and "*" not in lit:
+                clean = lit.replace("file://", "").strip()
+                if os.path.isfile(clean):
+                    return os.path.abspath(clean)
+
+        parts = [p.name for p in table_node.parts]
+        if not parts:
+            return None
+
+        raw_name = parts[-1]
+        if raw_name.lower().endswith(".parquet"):
+            clean = raw_name.replace("file://", "").strip()
+            if os.path.isfile(clean):
+                return os.path.abspath(clean)
+
+        cat_part = selected_catalog or "excalake"
+        db_part = selected_database or "default"
+        schema_part = selected_schema or "public"
+        tbl_part = parts[-1]
+
+        if len(parts) == 4:
+            cat_part = parts[0]
+            db_part = parts[1]
+            schema_part = parts[2]
+            tbl_part = parts[3]
+        elif len(parts) == 3:
+            db_part = parts[0]
+            schema_part = parts[1]
+            tbl_part = parts[2]
+        elif len(parts) == 2:
+            schema_part = parts[0]
+            tbl_part = parts[1]
+
+        cat = catalog_manager.get_catalog(cat_part)
+        if not cat:
+            return None
+
+        fq_id = f"{cat_part}.{db_part}.{schema_part}.{tbl_part}"
+        table_obj = cat.load_table(fq_id)
+        if not table_obj:
+            return None
+
+        data_files = list(table_obj.scan().plan_files())
+        if len(data_files) == 1:
+            f_path = data_files[0].file.file_path
+            clean_path = f_path.replace("file://", "").strip()
+            if clean_path.endswith(".parquet") and os.path.isfile(clean_path):
+                return os.path.abspath(clean_path)
+
+        return None
+    except Exception as e:
+        logger.debug(f"check_single_parquet_bypass check error: {e}")
+        return None
 
 def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, payload_schema: str, session_context: Optional[Dict[str, Any]]):
     start_time = time.perf_counter()
@@ -360,7 +475,7 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
     init_duckdb_storage_connection(conn)
     try:
         conn.execute("SET max_memory = '4GB';")
-        conn.execute("SET temp_directory = './duckdb_temp';")
+        conn.execute(f"PRAGMA temp_directory = '{SPILL_DIR}';")
     except Exception as e:
         logger.warning(f"Failed to set DuckDB connection resource limits: {e}")
     
@@ -463,8 +578,8 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
         if is_proxy_query:
             logger.info(f"Routing raw statement directly to connection proxy namespace '{query_ns}' (no local translation).")
             connector = get_connector(query_ns)
-            sanitized_id = task_id.replace("-", "_")
-            temp_table_name = f"res_{sanitized_id}"
+            target_file = os.path.join(QUERIES_DIR, f"{task_id}.parquet")
+            is_bypassed = False
             
             columns = []
             row_count = 0
@@ -487,13 +602,12 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
                             rows = cursor.fetchall()
                             row_count = len(rows)
                             
-                            # Construct Arrow Table and register in DuckDB
+                            # Construct Arrow Table and write directly to parquet cache
                             arrays = [pa.array([row[i] for row in rows]) for i in range(len(meta_cols))]
                             arrow_tbl = pa.Table.from_arrays(arrays, names=meta_cols)
-                            conn.register("temp_sqlite_rows", arrow_tbl)
-                            conn.execute(f'CREATE TABLE {temp_table_name} AS SELECT * FROM temp_sqlite_rows;')
+                            pq.write_table(arrow_tbl, target_file, compression="ZSTD", row_group_size=100000)
                             
-                            desc_res = conn.execute(f'DESCRIBE {temp_table_name}').fetchall()
+                            desc_res = conn.execute(f"DESCRIBE SELECT * FROM read_parquet('{target_file}') LIMIT 0;").fetchall()
                             columns = [{"name": row[0], "type": map_duckdb_type(row[1])} for row in desc_res]
                         db_conn.commit()
                         db_conn.close()
@@ -521,14 +635,11 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
                         driver_query_func = "mssql_scan"
 
                     try:
-                        # Symmetrically materialize pass-through query results directly into the result table
-                        conn.execute(f"CREATE TABLE {temp_table_name} AS SELECT * FROM {driver_query_func}('{s_ns}', ?);", [sql])
-                        
-                        desc_res = conn.execute(f'DESCRIBE {temp_table_name}').fetchall()
+                        conn.execute(f"COPY ({driver_query_func}('{s_ns}', ?)) TO '{target_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);", [sql])
+                        meta = pq.read_metadata(target_file)
+                        row_count = meta.num_rows
+                        desc_res = conn.execute(f"DESCRIBE SELECT * FROM read_parquet('{target_file}') LIMIT 0;").fetchall()
                         columns = [{"name": row[0], "type": map_duckdb_type(row[1])} for row in desc_res]
-                        
-                        count_res = conn.execute(f'SELECT COUNT(*) FROM {temp_table_name}').fetchone()
-                        row_count = count_res[0] if count_res else 0
                     except Exception as pg_err:
                         logger.warning(f"{driver_query_func} direct pass-through failed: {pg_err}.")
                         raise pg_err
@@ -547,10 +658,9 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
                             
                             arrays = [pa.array([row[i] for row in rows]) for i in range(len(meta_cols))]
                             arrow_tbl = pa.Table.from_arrays(arrays, names=meta_cols)
-                            conn.register("temp_oracle_rows", arrow_tbl)
-                            conn.execute(f'CREATE TABLE {temp_table_name} AS SELECT * FROM temp_oracle_rows;')
+                            pq.write_table(arrow_tbl, target_file, compression="ZSTD", row_group_size=100000)
                             
-                            desc_res = conn.execute(f'DESCRIBE {temp_table_name}').fetchall()
+                            desc_res = conn.execute(f"DESCRIBE SELECT * FROM read_parquet('{target_file}') LIMIT 0;").fetchall()
                             columns = [{"name": row[0], "type": map_duckdb_type(row[1])} for row in desc_res]
                         oracle_conn.close()
                     except Exception as ora_err:
@@ -559,12 +669,11 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
                             
                 elif s_type == "mock_db":
                     connector.attach(conn)
-                    conn.execute(f"CREATE TABLE {temp_table_name} AS ({sql});")
-                    desc_res = conn.execute(f'DESCRIBE {temp_table_name}').fetchall()
+                    conn.execute(f"COPY ({sql}) TO '{target_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);")
+                    meta = pq.read_metadata(target_file)
+                    row_count = meta.num_rows
+                    desc_res = conn.execute(f"DESCRIBE SELECT * FROM read_parquet('{target_file}') LIMIT 0;").fetchall()
                     columns = [{"name": row[0], "type": map_duckdb_type(row[1])} for row in desc_res]
-                    
-                    count_res = conn.execute(f'SELECT COUNT(*) FROM {temp_table_name}').fetchone()
-                    row_count = count_res[0] if count_res else 0
                 else:
                     columns = []
                     row_count = 0
@@ -578,10 +687,12 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
                         "columns": columns,
                         "row_count": row_count,
                         "duration_ms": execution_ms,
+                        "target_file": target_file,
+                        "is_bypassed": is_bypassed,
                         "completed_at": datetime.datetime.now(),
                         "last_accessed_at": datetime.datetime.now()
                     })
-            return # Bypassed DuckDB local analytical views block completely!
+            return
 
         # Dynamically mount ephemeral session database namespace if available via OOP Connector!
         has_real_db = False
@@ -628,6 +739,58 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
         selected_catalog = payload_ns.lower().strip() if payload_ns else "excalake"
         selected_database = payload_db.lower().strip() if payload_db else "default"
         selected_schema = payload_schema.lower().strip() if payload_schema else "public"
+
+        # Check for zero-copy bypass on simple SELECT * or projection queries resolving to a single local Parquet file
+        bypass_file = check_single_parquet_bypass(sql, selected_catalog, selected_database, selected_schema)
+        if bypass_file:
+            target_file = bypass_file
+            is_bypassed = True
+            meta = pq.read_metadata(target_file)
+            row_count = meta.num_rows
+
+            try:
+                import sqlglot
+                from sqlglot import exp
+                parsed_query = sqlglot.parse_one(sql)
+                is_star = len(parsed_query.expressions) == 1 and isinstance(parsed_query.expressions[0], exp.Star)
+            except Exception:
+                is_star = True
+
+            if is_star:
+                proj_sql = f"SELECT * FROM read_parquet('{target_file}')"
+            else:
+                clean_exprs = []
+                for e in parsed_query.expressions:
+                    e_copy = e.copy()
+                    for col in e_copy.find_all(exp.Column):
+                        col.set("table", None)
+                    clean_exprs.append(e_copy.sql(dialect="duckdb"))
+                proj_exprs = ", ".join(clean_exprs)
+                proj_sql = f"SELECT {proj_exprs} FROM read_parquet('{target_file}')"
+
+            desc_res = conn.execute(f"DESCRIBE {proj_sql} LIMIT 0;").fetchall()
+            columns = [{"name": row[0], "type": map_duckdb_type(row[1])} for row in desc_res]
+            sanitized_id = task_id.replace("-", "_")
+            temp_table_name = f"res_{sanitized_id}"
+            try:
+                conn.execute(f'CREATE OR REPLACE TEMP VIEW "{temp_table_name}" AS {proj_sql};')
+            except Exception:
+                pass
+            execution_ms = int((time.perf_counter() - start_time) * 1000)
+            logger.info(f"Zero-copy bypass activated for query task '{task_id}': reading from {target_file} ({row_count} rows, {len(columns)} cols)")
+            with tasks_lock:
+                if ALL_TASKS[task_id]["status"] != "CANCELLED":
+                    ALL_TASKS[task_id].update({
+                        "status": "SUCCEEDED",
+                        "columns": columns,
+                        "row_count": row_count,
+                        "duration_ms": execution_ms,
+                        "target_file": target_file,
+                        "is_bypassed": is_bypassed,
+                        "completed_at": datetime.datetime.now(),
+                        "last_accessed_at": datetime.datetime.now()
+                    })
+            return
 
         # Dynamic AST Table-connection federation logic using sqlglot and Catalog superclass get_table_source API on-demand
         try:
@@ -683,7 +846,10 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
                         try:
                             # Symmetrically retrieve and register the table source cleanly on-demand through the Catalog superclass API!
                             tbl_src = cat.get_table_source(conn, tbl_spec, database=db_part, schema=schema_part)
-                            new_table = sqlglot.parse_one(tbl_src, into=exp.Table)
+                            try:
+                                new_table = sqlglot.parse_one(tbl_src, into=exp.Table)
+                            except Exception:
+                                new_table = exp.Table(this=exp.to_identifier(tbl_src, quoted=True))
                             if table_node.args.get("alias"):
                                 new_table.set("alias", table_node.args["alias"])
                             table_node.replace(new_table)
@@ -699,23 +865,37 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
             logger.warning(f"SQL statement AST federation parser skipped: {parser_err}")
 
         start_time = time.perf_counter()
+        sql_clean = sql.strip().rstrip(";")
+        target_file = os.path.join(QUERIES_DIR, f"{task_id}.parquet")
+        is_bypassed = False
+
+        # Stream results to f"{QUERIES_DIR}/{stmt_id}.parquet" using COPY command
+        try:
+            conn.execute(f"COPY ({sql_clean}) TO '{target_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);")
+        except Exception:
+            try:
+                conn.execute(f"COPY (SELECT * FROM ({sql_clean})) TO '{target_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);")
+            except Exception:
+                arrow_res = conn.execute(sql_clean).arrow()
+                pq.write_table(arrow_res, target_file, compression="ZSTD", row_group_size=100000)
+
+        # Read row count directly from Parquet metadata
+        meta = pq.read_metadata(target_file)
+        row_count = meta.num_rows
+
+        # Retrieve column metadata via DESCRIBE on parquet file
+        desc_res = conn.execute(f"DESCRIBE SELECT * FROM read_parquet('{target_file}') LIMIT 0;").fetchall()
+        columns = [{"name": row[0], "type": map_duckdb_type(row[1])} for row in desc_res]
+
         sanitized_id = task_id.replace("-", "_")
         temp_table_name = f"res_{sanitized_id}"
-        
-        # Execute query statement directly into a materialized table in memory
-        sql_clean = sql.strip().rstrip(";")
-        conn.execute(f'CREATE TABLE {temp_table_name} AS ({sql_clean});')
-        
-        # Retrieve column metadata via DESCRIBE
-        desc_res = conn.execute(f'DESCRIBE {temp_table_name}').fetchall()
-        columns = [{"name": row[0], "type": map_duckdb_type(row[1])} for row in desc_res]
-        
-        # Retrieve total row count
-        count_res = conn.execute(f'SELECT COUNT(*) FROM {temp_table_name}').fetchone()
-        row_count = count_res[0] if count_res else 0
-        
+        try:
+            conn.execute(f'CREATE OR REPLACE TEMP VIEW "{temp_table_name}" AS SELECT * FROM read_parquet(\'{target_file}\');')
+        except Exception:
+            pass
+
         execution_ms = int((time.perf_counter() - start_time) * 1000)
-        
+
         with tasks_lock:
             if ALL_TASKS[task_id]["status"] != "CANCELLED":
                 ALL_TASKS[task_id].update({
@@ -723,6 +903,8 @@ def _statement_worker(task_id: str, sql: str, payload_ns: str, payload_db: str, 
                     "columns": columns,
                     "row_count": row_count,
                     "duration_ms": execution_ms,
+                    "target_file": target_file,
+                    "is_bypassed": is_bypassed,
                     "completed_at": datetime.datetime.now(),
                     "last_accessed_at": datetime.datetime.now()
                 })
@@ -841,6 +1023,7 @@ def _job_worker(task_id: str, payload: JobConfigPayload, session_context: Option
         except Exception as att_err:
             logger.warning(f"Worker thread failed to pre-attach catalog connection '{ns_clean}': {att_err}")
 
+    start_time = time.perf_counter()
     with tasks_lock:
         if ALL_TASKS.get(task_id, {}).get("status") == "CANCELLED":
             conn.close()
@@ -878,6 +1061,8 @@ def _job_worker(task_id: str, payload: JobConfigPayload, session_context: Option
                 conn.execute("CREATE TEMP TABLE IF NOT EXISTS simulated_source_table AS SELECT 1 as order_id, 101 as user_id, 99.99 as total_amount UNION ALL SELECT 2, 102, 149.50;")
                 conn.execute("CREATE OR REPLACE TEMP VIEW source_table AS SELECT * FROM simulated_source_table;")
                 conn.execute(f"CREATE OR REPLACE TEMP VIEW {payload.source.properties.table_name} AS SELECT * FROM simulated_source_table;")
+            elif s_type in ("parquet", "query_result"):
+                pass
             else:
                 raise ValueError(f"Failed to establish active connection views for remote database catalog namespace '{payload.source.type}' in this ETL task session.")
         
@@ -915,10 +1100,15 @@ def _job_worker(task_id: str, payload: JobConfigPayload, session_context: Option
                     schema_name = db_tuple[1].lower().strip()
                     
                     # List all tables registered inside this virtual database schema, e.g. ('newdb', 'default')
-                    tables_list = glob_catalog.list_tables(db_tuple)
+                    tables_list = glob_catalog.list_tables(conn, database_name, schema_name)
                     for tbl in tables_list:
-                        # Symmetrically, tbl is a 3-part tuple: (database, schema, table)
-                        tbl_name = tbl[2].lower().strip()
+                        # Symmetrically, tbl can be a 3-part tuple or table name string
+                        if isinstance(tbl, (tuple, list)) and len(tbl) >= 3:
+                            tbl_name = tbl[2].lower().strip()
+                        elif isinstance(tbl, (tuple, list)) and len(tbl) > 0:
+                            tbl_name = tbl[-1].lower().strip()
+                        else:
+                            tbl_name = str(tbl).lower().strip()
                         if has_real_db and payload.source.properties.table_name and tbl_name == payload.source.properties.table_name.lower().strip():
                             # Symmetrically prevent local Iceberg cached views from overriding the real attached source database table!
                             continue
@@ -975,46 +1165,68 @@ def _job_worker(task_id: str, payload: JobConfigPayload, session_context: Option
             ALL_TASKS[task_id]["metrics"]["current_phase"] = "executing_transform"
 
         # 1. Determine or construct the SELECT * FROM source_table query dynamically under the hood
-        query = None
-        if payload.transform and payload.transform.properties and payload.transform.properties.query:
-            query = payload.transform.properties.query
-        else:
-            src_table = payload.source.properties.table_name
-            src_schema = payload.source.properties.schema_name or "public"
-            src_db = payload.source.properties.database
-            
-            # Find the active namespace name for this source type
-            ns_name = None
-            for ns_key, ns_val in NAMESPACE_TO_SESSION.items():
-                if ns_val["type"].lower().strip() == s_type:
-                    ns_name = ns_key.lower().strip()
-                    break
-                    
-            if not ns_name:
-                ns_name = s_type
-                
-            # Symmetrically resolve unified table source identifier using the connection's get_table_source API!
-            connector = get_connector(ns_name)
-            if connector:
-                tbl_src = connector.get_table_source(conn, src_table, database=src_db, schema=src_schema)
-                query = f"SELECT * FROM {tbl_src}"
+        if s_type in ("parquet", "query_result"):
+            src_props = payload.source.properties
+            parquet_path = src_props.file_path or src_props.path
+            task_ref = src_props.task_id or src_props.query_id or src_props.table_name
+            if not parquet_path and task_ref:
+                clean_ref = task_ref.replace(".parquet", "")
+                candidate = os.path.join(QUERIES_DIR, f"{clean_ref}.parquet")
+                if os.path.exists(candidate):
+                    parquet_path = candidate
+                elif os.path.exists(task_ref):
+                    parquet_path = task_ref
+
+            if not parquet_path or not os.path.exists(parquet_path):
+                raise FileNotFoundError(f"Source Parquet result file not found: {parquet_path or task_ref}")
+
+            if payload.transform and payload.transform.properties and payload.transform.properties.query:
+                query = payload.transform.properties.query
+                arrow_table = conn.execute(f"WITH query_result AS (SELECT * FROM read_parquet('{parquet_path}')) {query}").fetch_arrow_table()
             else:
-                # Fallback if no connector is found
-                query = f'SELECT * FROM "{ns_name}"."{src_schema}"."{src_table}"'
+                query = f"SELECT * FROM read_parquet('{parquet_path}')"
+                arrow_table = pq.read_table(parquet_path)
+        else:
+            query = None
+            if payload.transform and payload.transform.properties and payload.transform.properties.query:
+                query = payload.transform.properties.query
+            else:
+                src_table = payload.source.properties.table_name
+                src_schema = payload.source.properties.schema_name or "public"
+                src_db = payload.source.properties.database
+                
+                # Find the active namespace name for this source type
+                ns_name = None
+                for ns_key, ns_val in NAMESPACE_TO_SESSION.items():
+                    if ns_val["type"].lower().strip() == s_type:
+                        ns_name = ns_key.lower().strip()
+                        break
+                        
+                if not ns_name:
+                    ns_name = s_type
+                    
+                # Symmetrically resolve unified table source identifier using the connection's get_table_source API!
+                connector = get_connector(ns_name)
+                if connector:
+                    tbl_src = connector.get_table_source(conn, src_table, database=src_db, schema=src_schema)
+                    query = f"SELECT * FROM {tbl_src}"
+                else:
+                    # Fallback if no connector is found
+                    query = f'SELECT * FROM "{ns_name}"."{src_schema}"."{src_table}"'
 
-            # Symmetrically apply incremental watermark filter constraint on append mode
-            if write_mode == "append" and payload.target.incremental_column and payload.target.user_filter_value:
-                col = payload.target.incremental_column
-                val = payload.target.user_filter_value
-                formatted_val = format_watermark_value_str(val)
-                query = f"{query} WHERE \"{col}\" > {formatted_val}"
+                # Symmetrically apply incremental watermark filter constraint on append mode
+                if write_mode == "append" and payload.target.incremental_column and payload.target.user_filter_value:
+                    col = payload.target.incremental_column
+                    val = payload.target.user_filter_value
+                    formatted_val = format_watermark_value_str(val)
+                    query = f"{query} WHERE \"{col}\" > {formatted_val}"
 
-        # Execute source query to materialize PyArrow Table with self-healing fallback
-        try:
-            arrow_table = conn.execute(query).fetch_arrow_table()
-        except Exception as q_err:
-            logger.info(f"Primary table transfer query failed: {q_err}. Falling back to flat-mapped view for {payload.source.properties.table_name}")
-            arrow_table = conn.execute(f'SELECT * FROM "{payload.source.properties.table_name}"').fetch_arrow_table()
+            # Execute source query to materialize PyArrow Table with self-healing fallback
+            try:
+                arrow_table = conn.execute(query).fetch_arrow_table()
+            except Exception as q_err:
+                logger.info(f"Primary table transfer query failed: {q_err}. Falling back to flat-mapped view for {payload.source.properties.table_name}")
+                arrow_table = conn.execute(f'SELECT * FROM "{payload.source.properties.table_name}"').fetch_arrow_table()
         
         # 1.5. Symmetrically cast any nanosecond timestamps to microseconds to comply with PyIceberg constraints
         arrow_table = _cast_arrow_nanosecond_timestamps(arrow_table)
@@ -1172,32 +1384,30 @@ def _job_worker(task_id: str, payload: JobConfigPayload, session_context: Option
             
             target_location = target_ns if (target_ns and (target_ns.startswith("/") or target_ns.startswith("file://") or target_ns.startswith("s3://"))) else default_location
             
-            # Ensure locations are standardized URIs
-            if not target_location.startswith("file://") and not target_location.startswith("s3://"):
-                target_physical_uri = f"file://{os.path.abspath(target_location)}"
-            else:
-                target_physical_uri = target_location
-                
-            metadata_storage_path = target_location
-            if not metadata_storage_path.startswith("file://") and not metadata_storage_path.startswith("s3://"):
-                metadata_storage_path = f"file://{os.path.abspath(metadata_storage_path)}"
-            
-            # Resolve physical paths cleanly
-            meta_path_clean = metadata_storage_path.replace("file://", "")
-            target_path_clean = target_physical_uri.replace("file://", "")
-            
-            metadata_table_dir = default_storage.join(meta_path_clean, target_db, target_schema, target_table)
-            target_table_dir = default_storage.join(target_path_clean, target_db, target_schema, target_table)
-            
-            # Symmetrically create the target folders and ensure permissions
-            default_storage.ensure_directory(target_table_dir)
-            default_storage.ensure_directory(metadata_table_dir)
-            
-            location = f"file://{metadata_table_dir}"
+            if hasattr(catalog, "resolve_storage_location"):
+                try:
+                    target_location = catalog.resolve_storage_location(target_location)
+                except Exception:
+                    pass
+
+            target_storage = get_storage(target_location)
+            target_physical_uri = target_storage.normalize_uri(target_location)
+            if target_physical_uri.startswith("file://s3://"):
+                target_physical_uri = target_physical_uri[7:]
+
+            metadata_table_dir, target_data_dir = target_storage.build_table_paths(
+                target_physical_uri, target_db, target_schema, target_table
+            )
+
+            # Symmetrically ensure target directories
+            target_storage.ensure_directory(target_data_dir)
+            target_storage.ensure_directory(metadata_table_dir)
+
+            location = metadata_table_dir
             properties = {}
             if target_physical_uri:
-                properties["write.data.path"] = f"file://{target_table_dir}/data"
-            
+                properties["write.data.path"] = target_data_dir
+
             table = catalog.create_table(table_id, schema=schema, location=location, properties=properties)
             
             # Symmetrically resolve watermark incremental column metadata
@@ -1239,14 +1449,22 @@ def _job_worker(task_id: str, payload: JobConfigPayload, session_context: Option
                     pass
                 raise e
             
+        execution_ms = int((time.perf_counter() - start_time) * 1000)
         with tasks_lock:
             if ALL_TASKS[task_id]["status"] != "CANCELLED":
                 ALL_TASKS[task_id]["status"] = "SUCCEEDED"
+                ALL_TASKS[task_id]["row_count"] = arrow_table.num_rows
+                ALL_TASKS[task_id]["duration_ms"] = execution_ms
+                ALL_TASKS[task_id]["completed_at"] = datetime.datetime.now()
                 ALL_TASKS[task_id]["data"] = {
                     "output_table_id": table_id,
                     "rows_written": arrow_table.num_rows
                 }
-                ALL_TASKS[task_id]["metrics"]["current_phase"] = "completed"
+                ALL_TASKS[task_id]["metrics"].update({
+                    "current_phase": "completed",
+                    "row_count": arrow_table.num_rows,
+                    "duration_ms": execution_ms
+                })
                 
     except duckdb.InterruptException:
         with tasks_lock:
@@ -1310,6 +1528,7 @@ async def get_task_status(request: Request, task_id: str) -> JSONResponse:
         
     from config import TaskStatusResponse, ColumnMetadata
     
+    target_f = task.get("target_file")
     # Map raw task cache dict dynamically into TaskStatusResponse
     status_response = TaskStatusResponse(
         task_id=task.get("task_id", task_id),
@@ -1321,7 +1540,10 @@ async def get_task_status(request: Request, task_id: str) -> JSONResponse:
         created_at=task.get("created_at", datetime.datetime.now()),
         completed_at=task.get("completed_at"),
         last_accessed_at=task.get("last_accessed_at"),
-        error=task.get("error")
+        error=task.get("error"),
+        target_file=target_f,
+        result_file_path=target_f,
+        query_id=task.get("task_id", task_id)
     )
     
     return JSONResponse(json.loads(status_response.json()))
@@ -1339,30 +1561,47 @@ async def get_task_results(request: Request, task_id: str) -> JSONResponse:
         conn = ACTIVE_CONNECTIONS.get(task_id)
 
     if not task:
-        return JSONResponse({"status": "error", "message": "Task not found"}, status_code=404)
+        return JSONResponse({"status": "not_found", "message": "Task not found"}, status_code=404)
 
     if task["status"] != "SUCCEEDED":
         return JSONResponse({"status": "error", "message": "Task has not succeeded yet"}, status_code=400)
 
-    if not conn:
-        return JSONResponse({"status": "error", "message": "Connection expired or dropped"}, status_code=404)
+    target_file = task.get("target_file")
+    if not target_file or not os.path.exists(target_file):
+        return JSONResponse({"status": "error", "message": "Result parquet file not found or expired"}, status_code=404)
 
     # Touch task accessed timestamp to extend TTL
     touch_task_last_accessed(task_id)
 
     limit = end_row - start_row
     offset = start_row
-    sanitized_id = task_id.replace("-", "_")
-    temp_table_name = f"res_{sanitized_id}"
 
     try:
-        data = conn.execute(f'SELECT * FROM {temp_table_name} LIMIT ? OFFSET ?;', [limit, offset]).fetchall()
+        if not conn:
+            conn = duckdb.connect(database=":memory:")
+            init_duckdb_storage_connection(conn)
+
+        if task.get("is_bypassed") and task.get("columns"):
+            col_names = [f'"{c["name"]}"' for c in task["columns"]]
+            proj_str = ", ".join(col_names)
+            sanitized_id = task_id.replace("-", "_")
+            temp_view = f"res_{sanitized_id}"
+            try:
+                data = conn.execute(f'SELECT * FROM "{temp_view}" LIMIT ? OFFSET ?;', [limit, offset]).fetchall()
+            except Exception:
+                data = conn.execute(f"SELECT {proj_str} FROM read_parquet('{target_file}') LIMIT ? OFFSET ?;", [limit, offset]).fetchall()
+        else:
+            data = conn.execute(f"SELECT * FROM read_parquet('{target_file}') LIMIT ? OFFSET ?;", [limit, offset]).fetchall()
+
         data_serialized = [
             [serialize_value(item) for item in row]
             for row in data
         ]
         return JSONResponse({
             "task_id": task_id,
+            "query_id": task_id,
+            "target_file": target_file,
+            "result_file_path": target_file,
             "startRow": start_row,
             "endRow": end_row,
             "totalRows": task.get("row_count", 0),
@@ -1396,23 +1635,29 @@ async def cancel_task(request: Request, task_id: str) -> JSONResponse:
         return JSONResponse({"status": "cancelled", "task_id": task_id})
         
     else:
-        sanitized_id = task_id.replace("-", "_")
-        temp_table_name = f"res_{sanitized_id}"
-        
         with tasks_lock:
             active_con = ACTIVE_CONNECTIONS.pop(task_id, None)
-            ALL_TASKS.pop(task_id, None)
+            deleted_task = ALL_TASKS.pop(task_id, None)
             
         if active_con:
             try:
-                active_con.execute(f'DROP TABLE IF EXISTS {temp_table_name};')
-            except Exception as e:
-                logger.error(f"Error dropping temporary table {temp_table_name}: {e}")
-            finally:
-                try:
-                    active_con.close()
-                except Exception:
-                    pass
+                active_con.close()
+            except Exception:
+                pass
+
+        # If stmt_id points to a generated cache file in QUERIES_DIR, delete it from disk
+        if deleted_task:
+            target_file = deleted_task.get("target_file")
+            is_bypassed = deleted_task.get("is_bypassed", False)
+            if target_file and not is_bypassed:
+                norm_target = os.path.abspath(target_file)
+                norm_queries = os.path.abspath(QUERIES_DIR)
+                if norm_target.startswith(norm_queries) and os.path.exists(norm_target):
+                    try:
+                        os.remove(norm_target)
+                        logger.info(f"Deleted query cache file: {norm_target}")
+                    except Exception as rm_err:
+                        logger.warning(f"Failed to delete query cache file {norm_target}: {rm_err}")
                     
         return JSONResponse({"status": "deleted", "task_id": task_id})
 

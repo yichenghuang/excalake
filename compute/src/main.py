@@ -127,6 +127,8 @@ routes = [
     Route("/v1/app/namespaces/{ns}/tables/{table}/snapshots/expire", expire_table_snapshots, methods=["POST"]),
     
     # 3-Tier Enterprise Storage & Catalog REST Paths
+    Route("/api/v1/storages", list_storages, methods=["GET"]),
+    Route("/api/v1/storages/{storage_id:path}", get_storage_details, methods=["GET"]),
     Route("/app/v1/storages", list_storages, methods=["GET"]),
     Route("/app/v1/storages/{storage_id:path}", get_storage_details, methods=["GET"]),
     Route("/app/v1/catalogs", list_catalogs, methods=["GET"]),

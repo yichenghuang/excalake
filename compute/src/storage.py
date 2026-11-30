@@ -448,6 +448,10 @@ class LocalStorage(Storage):
         except Exception:
             target_location = "./data"
 
+        if target_location.startswith("s3://") or target_location.startswith("file://s3://"):
+            s3_store = get_storage(target_location)
+            return s3_store.append_to_iceberg(table, arrow_table, target_location, snapshot_properties, catalog)
+
         resolved_physical_uri = self.normalize_uri(target_location)
 
         # Symmetrically extract db, schema, and table name using robust negative-indexing relative to end of tuple
@@ -1037,8 +1041,14 @@ def register_s3_storage(storage_def: Dict[str, Any], catalog_name: Optional[str]
 
 def init_duckdb_storage_connection(conn: duckdb.DuckDBPyConnection) -> None:
     """
-    Applies all active S3 TEMPORARY SECRET statements to a newly created DuckDB connection.
+    Configures spill directory and applies all active S3 TEMPORARY SECRET statements to a newly created DuckDB connection.
     """
+    try:
+        from state import SPILL_DIR
+        conn.execute(f"PRAGMA temp_directory = '{SPILL_DIR}';")
+    except Exception:
+        pass
+
     for sql in _ACTIVE_S3_SECRET_STATEMENTS:
         try:
             conn.execute(sql)
@@ -1050,10 +1060,18 @@ def get_storage(location_or_uri: Optional[str] = None, **kwargs) -> Storage:
     """
     Factory function returning the appropriate Storage instance.
     If location starts with 's3://', returns the matching registered S3Storage or a new S3Storage.
+    If location is a registered S3 catalog alias, returns that S3Storage.
     If S3 parameters are passed in kwargs, returns S3Storage.
     Otherwise returns default_storage (LocalStorage).
     """
     loc_str = str(location_or_uri).strip() if location_or_uri else ""
+    if loc_str.startswith("file://s3://"):
+        loc_str = loc_str[7:]
+
+    if loc_str:
+        if loc_str.lower() in _REGISTERED_S3_STORAGES:
+            return _REGISTERED_S3_STORAGES[loc_str.lower()]
+
     if loc_str.startswith("s3://"):
         for scope_prefix, s3_store in _REGISTERED_S3_STORAGES.items():
             if loc_str.startswith(scope_prefix) or (s3_store.bucket and loc_str.startswith(f"s3://{s3_store.bucket}")):
