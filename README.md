@@ -81,6 +81,51 @@ Excalake can be configured through environment variables or a JSON configuration
 
 See the [Configuration Guide](./docs/configuration.md) for storage, catalog, and connection settings.
 
+## MCP Server
+
+Excalake includes a built-in [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server powered by FastMCP, enabling AI assistants (such as Claude Desktop, Grok, and Cursor) to safely inspect schemas and run analytical queries over DuckDB and Apache Iceberg catalogs.
+
+### Connection Configurations
+
+**Local Process (`stdio`)** — for Claude Desktop or Cursor:
+
+```json
+{
+  "mcpServers": {
+    "excalake": {
+      "command": "uv",
+      "args": ["run", "--project", "/path/to/excalake/compute", "python", "-m", "mcp.server"],
+      "env": {
+        "EXCALAKE_TOKEN": "your-access-token",
+        "EXCALAKE_CATALOG_CONFIG": "/path/to/excalake/compute/catalog.cfg"
+      }
+    }
+  }
+}
+```
+
+**Remote HTTP / SSE** — for Grok, LibreChat, or tunneling:
+* **URL**: `https://<host>/mcp` *(or `https://<host>/sse`)*
+* **Header**: `Authorization: Bearer <EXCALAKE_TOKEN>` *(or `?token=<EXCALAKE_TOKEN>`)*
+
+### Available Tools
+
+| Tool | Description | Key Parameters |
+| :--- | :--- | :--- |
+| `list_tables` | Lists all tables and views in DuckDB and registered Iceberg catalogs. | *None* |
+| `get_table_schema` | Returns column names, data types, and up to 3 sample rows. | `table_name` (*string*, required) |
+| `query_data` | Executes read-only SQL queries (`SELECT`/`WITH`) capped to 100 rows. | `sql` (*string*, required) |
+
+*(Resources & Prompts: None. Excalake uses dynamic analytical tools.)*
+
+### Example Prompts
+
+- *"What tables are available in my Excalake warehouse?"*
+- *"Show me the schema and sample rows for the transactions table."*
+- *"Calculate the top 5 users by total transaction amount."*
+
+For detailed setup, dual-transport routing, and troubleshooting, see the [MCP Server Guide](./docs/mcp.md).
+
 ## Documentation
 
 Explore the documentation for more details:
@@ -88,6 +133,7 @@ Explore the documentation for more details:
 | Documentation | Description |
 | :--- | :--- |
 | [Technical Documentation](./docs/README.md) | Architecture guides, workflows, and technical references. |
+| [MCP Server Guide](./docs/mcp.md) | AI agent integration, client setups, and tool references. |
 | [Query Execution](./docs/architecture/query-flow.md) | SQL execution, query processing, and result caching. |
 | [Data Ingestion](./docs/architecture/data-ingestion.md) | Database and CSV ingestion workflows. |
 | [Backend Documentation](./compute/README.md) | Backend architecture, components, and development. |

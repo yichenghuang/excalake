@@ -12,6 +12,8 @@ In-depth technical architecture documents featuring complete Mermaid sequence di
   * Details client-side SQL submission, session token routing, DuckDB execution, zero-copy Parquet read bypass, intermediate Parquet result caching (`QUERIES_DIR`), and background 24-hour TTL file garbage collection.
 * **[Data Ingestion & ETL Transfer Architecture](./architecture/data-ingestion.md)**
   * Details the end-to-end data transfer lifecycle from external database connectors (PostgreSQL, MySQL, SQLite) or flat CSV files into local PyIceberg or Apache Polaris-managed Iceberg tables (backed by SeaweedFS/Generic S3 or local filesystem storage).
+* **[Model Context Protocol (MCP) Server](./mcp.md)**
+  * Details the AI agent integration architecture, FastMCP dual HTTP/SSE/stdio transports, Bearer authentication, AST safety validations, and read-only analytical tool reference.
 
 ---
 

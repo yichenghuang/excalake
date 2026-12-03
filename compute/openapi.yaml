@@ -1,9 +1,9 @@
 openapi: 3.0.3
 info:
-  title: Duckflake Compute Engine API
+  title: Excalake Compute Engine API
   description: |
     Comprehensive high-performance REST and analytical query execution engine powered by Starlette and DuckDB.
-    Supports ephemeral, thread-safe database attachments (PostgreSQL, SQLite, MySQL) via stateless session-token handshakes (`X-Session-Token`).
+    Supports ephemeral, thread-safe database attachments (PostgreSQL, MySQL) via stateless session-token handshakes (`X-Session-Token`).
   version: 1.0.0
 servers:
   - url: http://localhost:8000
@@ -27,6 +27,18 @@ paths:
                   engine:
                     type: string
                     example: "DuckDB"
+
+  /mcp:
+    post:
+      summary: Model Context Protocol (MCP) Streamable HTTP Endpoint
+      description: Streamable HTTP and SSE transport endpoint for Model Context Protocol (MCP) clients. Requires Bearer token authentication matching the workspace ACCESS_TOKEN.
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Successful MCP JSON-RPC or SSE event stream connection.
+        "401":
+          description: Unauthorized. Missing or invalid Bearer access token.
 
   /api/v1/namespaces/open:
     post:

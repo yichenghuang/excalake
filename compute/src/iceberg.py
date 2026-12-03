@@ -1919,6 +1919,10 @@ class CatalogRegistry:
             
         raise ValueError(f"Catalog '{name}' is not registered or found inside the CatalogRegistry.")
 
+    def list_catalogs(self) -> List[str]:
+        """Returns the list of registered catalog names."""
+        return list(self._catalogs.keys())
+
 
 # Instantiate singleton backward-compat wrappers
 catalog_manager = CatalogRegistry()
